@@ -14,19 +14,19 @@
 
 // declare MPI timers here too - these were externs
 
-hila::timer start_send_timer("MPI start send");
-hila::timer wait_send_timer("MPI wait send");
-hila::timer post_receive_timer("MPI post receive");
-hila::timer wait_receive_timer("MPI wait receive");
-hila::timer synchronize_timer("MPI synchronize");
-hila::timer reduction_timer("MPI reduction");
-hila::timer reduction_wait_timer("MPI reduction wait");
-hila::timer broadcast_timer("MPI broadcast");
-hila::timer send_timer("MPI send field");
-hila::timer drop_comms_timer("MPI wait drop_comms");
-hila::timer partition_sync_timer("partition sync");
+hila::timer start_send_timer("MPI start send", hila::timer::host_timing);
+hila::timer wait_send_timer("MPI wait send", hila::timer::host_timing);
+hila::timer post_receive_timer("MPI post receive", hila::timer::host_timing);
+hila::timer wait_receive_timer("MPI wait receive", hila::timer::host_timing);
+hila::timer synchronize_timer("MPI synchronize", hila::timer::host_timing);
+hila::timer reduction_timer("MPI reduction", hila::timer::host_timing);
+hila::timer reduction_wait_timer("MPI reduction wait", hila::timer::host_timing);
+hila::timer broadcast_timer("MPI broadcast", hila::timer::host_timing);
+hila::timer send_timer("MPI send field", hila::timer::host_timing);
+hila::timer drop_comms_timer("MPI wait drop_comms", hila::timer::host_timing);
+hila::timer partition_sync_timer("partition sync", hila::timer::host_timing);
 
-hila::timer field_alloc_timer("Field allocation");
+hila::timer field_alloc_timer("Field allocation", hila::timer::host_timing);
 
 // let us house the partitions-struct here
 

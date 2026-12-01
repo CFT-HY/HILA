@@ -245,19 +245,27 @@
 #define GPUFFT_MPI_SEND_WINDOW 1
 #endif
 
-/** @brief GPU_SYNCHRONIZE_TIMERS : if set and !=0 synchronize GPU on timer calls, in order to
- * obtain meaningful timer values
+/** @brief GPU_TIMERS : how hila::timer measures time on GPUs
  *
- * @details Because GPU kernel launch is asynchronous process, the timers by default may not measure
- * the actual time used in GPU kernel execution. Defining GPU_SYNCHRONIZE_TIMERS inserts GPU
- * synchronization calls to timers.  This is off by default, because this may slow down GPU code.
- * Turn on in order to measure more accurately the time spent in different parts of the code.
+ * @details GPU kernel launches are asynchronous, so the host clock alone does not show where the
+ * GPU spends its time.
+ *  - GPU_TIMERS=0 : host clock only.  Fine-grained timers are likely to be misleading.
+ *  - GPU_TIMERS=1 : (default) record GPU events at timer start() and stop(), and measure the GPU
+ *                   timeline between them.  Does not synchronize the GPU; the intervals are added
+ *                   to the timer when they complete.
+ *  - GPU_TIMERS=2 : synchronize the GPU at every start() and stop() (host clock).  Exact but
+ *                   slows down GPU code.
+ * The old option GPU_SYNCHRONIZE_TIMERS (!= 0) is equivalent to GPU_TIMERS=2.
  */
 
-#ifdef GPU_SYNCHRONIZE_TIMERS
-#if GPU_SYNCHRONIZE_TIMERS == 0
-#undef GPU_SYNCHRNONIZE_TIMERS
+#if defined(GPU_SYNCHRONIZE_TIMERS) && !defined(GPU_TIMERS)
+#if (GPU_SYNCHRONIZE_TIMERS + 0) != 0
+#define GPU_TIMERS 2
 #endif
+#endif
+
+#ifndef GPU_TIMERS
+#define GPU_TIMERS 1
 #endif
 
 

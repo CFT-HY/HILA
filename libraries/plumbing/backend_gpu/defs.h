@@ -122,6 +122,8 @@ using gpuError = cudaError;
 #define gpuEventQuery(a) cudaEventQuery(a)
 #define gpuEventSynchronize(a) GPU_CHECK(cudaEventSynchronize(a))
 #define gpuEventDestroy(a) GPU_CHECK(cudaEventDestroy(a))
+#define gpuEventElapsedTime(ms, a, b) GPU_CHECK(cudaEventElapsedTime(ms, a, b))
+#define gpuErrorNotReady cudaErrorNotReady
 #define gpuMemset(a, b, c) GPU_CHECK(cudaMemset(a, b, c))
 #define gpuMemsetAsync(a, b, c, d) GPU_CHECK(cudaMemsetAsync(a, b, c, d))
 #define gpuMemcpyToSymbol(a, b, size, c, dir) GPU_CHECK(cudaMemcpyToSymbol(a, b, size, c, dir))
@@ -188,6 +190,8 @@ using gpuError = hipError_t;
 #define gpuEventQuery(a) hipEventQuery(a)
 #define gpuEventSynchronize(a) GPU_CHECK(hipEventSynchronize(a))
 #define gpuEventDestroy(a) GPU_CHECK(hipEventDestroy(a))
+#define gpuEventElapsedTime(ms, a, b) GPU_CHECK(hipEventElapsedTime(ms, a, b))
+#define gpuErrorNotReady hipErrorNotReady
 #define gpuMemset(a, b, c) GPU_CHECK(hipMemset(a, b, c))
 #define gpuMemsetAsync(a, b, c, d) GPU_CHECK(hipMemsetAsync(a, b, c, d))
 #define gpuMemcpyToSymbol(a, b, size, c, dir)                                                      \
