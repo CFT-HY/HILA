@@ -271,7 +271,9 @@ void hila::initialize(int argc, char **argv) {
     hila::out0 << "ReductionVector with atomic operations (GPU_VECTOR_REDUCTION_THREAD_BLOCKS=0)\n";
 #else
     hila::out0 << "ReductionVector with " << GPU_VECTOR_REDUCTION_THREAD_BLOCKS
-               << " thread blocks\n";
+               << " thread blocks, atomic operations if the copies exceed "
+               << (GPU_VECTOR_REDUCTION_MAX_MEMORY) / (1024 * 1024)
+               << " MB (GPU_VECTOR_REDUCTION_MAX_MEMORY)\n";
 #endif
 
     if (!hila::check_input)

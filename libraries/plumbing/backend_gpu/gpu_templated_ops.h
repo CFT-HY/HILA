@@ -340,34 +340,75 @@ __device__ inline float atomicMultiply(float *dp, float v) {
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+/// ReductionVector access in hilapp-generated kernels: in `rv[i] += v` hilapp replaces `rv`
+/// with `hila_rv_accessor<T>{ptr, HILA_rv_ncopies_, HILA_thread_id}`.
+/// ncopies > 0: each thread adds to its own copy of the vector, the copies of element i
+/// are at ptr[i*ncopies + (0 .. ncopies-1)].  ncopies == 0: atomic operations on a single
+/// copy.  Indices are size_t: i*ncopies can exceed 2^31.
+
+template <typename T>
+struct hila_rv_accessor {
+    T *ptr;
+    unsigned ncopies;
+    unsigned tid;
+
+    struct element {
+        T *p;
+        bool atomic;
+
+        template <typename B>
+        __device__ inline void operator+=(const B &v) const {
+            if (!atomic) {
+                *p += v;
+            } else {
+                if constexpr (std::is_same<T, double>::value)
+                    atomic_Add(p, v); // see atomic_Add above
+                else
+                    atomicAdd(p, v);
+            }
+        }
+
+        // products use always a single copy (the per-thread copies are summed)
+        template <typename B>
+        __device__ inline void operator*=(const B &v) const {
+            atomicMultiply(p, v);
+        }
+    };
+
+    template <typename I>
+    __device__ inline element operator[](const I &i) const {
+        size_t idx = static_cast<size_t>(i);
+        if (ncopies > 0)
+            return element{ptr + idx * ncopies + tid, false};
+        else
+            return element{ptr + idx, true};
+    }
+};
+
+///////////////////////////////////////////////////////////////////////////////
 
 /**
  * @brief Vector reduction kernel using CUB block reduce
- * @details Reduces 8192 chunk subarrays in input data and outupts them to output array of size
- * reduction vector
+ * @details Block b sums the ncopies copies of element b, D[b*ncopies + (0 .. ncopies-1)],
+ * to output[b].
  *
  * @tparam T Lattice data type
- * @param D input data of size 8192*reduction_size
+ * @param D input data of size ncopies*reduction_size
  * @param output output array of size reduction_size
- * @param reduction_size reduction vector length
- * @param threads max number of threads which is 8192
+ * @param ncopies number of copies (threads in the reduction loop)
  */
 template <typename T, int BLOCK_SIZE>
-__global__ void sum_blocked_vectorreduction_kernel_cub(T *D, T *output, int reduction_size,
-                                                       int threads) {
+__global__ void sum_blocked_vectorreduction_kernel_cub(const T *D, T *output, unsigned ncopies) {
     using BlockReduce = gpucub::BlockReduce<T, BLOCK_SIZE>;
     __shared__ typename BlockReduce::TempStorage temp_storage;
 
-    int global_thread_id = blockIdx.x * threads + threadIdx.x;
-    int stride = BLOCK_SIZE;
+    // size_t: blockIdx.x * ncopies may exceed 2^31
+    const T *Db = D + (size_t)blockIdx.x * ncopies;
     T local_sum;
     _hila_kernel_set_zero(local_sum);
 
-    for (int i = 0; i < max(1, (threads + stride - 1) / stride); i++) {
-        int index = global_thread_id + i * stride;
-        if (index < reduction_size * threads) {
-            _hila_kernel_add_var(local_sum, D[index]);
-        }
+    for (unsigned i = threadIdx.x; i < ncopies; i += BLOCK_SIZE) {
+        _hila_kernel_add_var(local_sum, Db[i]);
     }
 
     T total_sum;
@@ -378,25 +419,38 @@ __global__ void sum_blocked_vectorreduction_kernel_cub(T *D, T *output, int redu
 }
 
 /**
- * @brief host function that calls device kernel sum_blocked_vectorredcutin_kernel_cub
- * @details If one runs out of shared memory or resources for kernel launch it is due to the type T
- * requiring too many resources. One can change GPU_BLOCK_REDUCTION_THREADS to a smaller number at
- * the cost of a slight performance loss.
+ * @brief Collect the ReductionVector result of an onsites loop to the host.
+ * @details If ncopies > 0, the ncopies copies of each element are summed with
+ * sum_blocked_vectorreduction_kernel_cub. If one runs out of shared memory or resources for
+ * kernel launch it is due to the type T requiring too many resources. One can change
+ * GPU_BLOCK_REDUCTION_THREADS to a smaller number at the cost of a slight performance loss.
+ * If ncopies == 0 (atomic operations), data is just copied.
  *
  * @tparam T Lattice data type
- * @param D input data of size 8192*reduction_size
- * @param output output array of size reduction_size
+ * @param data device data, size ncopies*reduction_size (or reduction_size if ncopies == 0)
+ * @param output host output array of size reduction_size
  * @param reduction_size reduction vector length
- * @param threads max number of threads which is 8192
+ * @param ncopies number of copies
  */
 template <typename T>
-void sum_blocked_vectorreduction(T *data, T *output, const int reduction_size, const int threads) {
+void sum_blocked_vectorreduction(T *data, T *output, const int reduction_size,
+                                 const unsigned ncopies) {
+    if (reduction_size <= 0)
+        return;
+    if (ncopies == 0) {
+        // the loop ran on compute_stream
+        gpuStreamSynchronize(hila::compute_stream());
+        gpuMemcpy(output, data, reduction_size * sizeof(T), gpuMemcpyDeviceToHost);
+        check_device_error("vectorreduction copy");
+        return;
+    }
+
     T *output_device;
     gpuMalloc(&output_device, reduction_size * sizeof(T));
     // on compute_stream: that is where the preceding onsites loop wrote data
     sum_blocked_vectorreduction_kernel_cub<T, GPU_BLOCK_REDUCTION_THREADS>
         <<<reduction_size, GPU_BLOCK_REDUCTION_THREADS, 0, hila::compute_stream()>>>(
-            data, output_device, reduction_size, threads);
+            data, output_device, ncopies);
 
     hila::synchronize_threads();
     gpuMemcpy(output, output_device, reduction_size * sizeof(T), gpuMemcpyDeviceToHost);

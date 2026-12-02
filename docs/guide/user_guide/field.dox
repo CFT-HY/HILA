@@ -548,6 +548,14 @@ N fields G[N], where we know the field values are between 0 and fmax:
 > NOTE: ReductionVector indexing has no protection. Using index past the 
 > ends of the array will cause trouble!
 
+On GPUs a ReductionVector loop by default gives each thread its own copy of the vector
+(`GPU_VECTOR_REDUCTION_THREAD_BLOCKS` thread blocks of `N_threads` threads), and sums the
+copies after the loop.  This is fast for short vectors (histograms).  If the copies would take
+more than `GPU_VECTOR_REDUCTION_MAX_MEMORY` bytes (default 32 MB, all ReductionVectors of the
+loop together), the loop uses atomic additions to a single copy instead; this is decided at run
+time.  `GPU_VECTOR_REDUCTION_THREAD_BLOCKS=0` uses always atomic operations.  Products
+(`rv[i] *= ..`) use always atomic operations.  See params.h.
+
 ## Projections {#field_projection_guide}
 
 A projection sums the field over one or more directions, giving an array over

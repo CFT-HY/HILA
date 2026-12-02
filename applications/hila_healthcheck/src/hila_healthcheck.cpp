@@ -286,6 +286,31 @@ void test_reductions() {
     }
 
     {
+        // Large ReductionVectors: on GPUs these do not fit as per-thread copies
+        // (GPU_VECTOR_REDUCTION_MAX_MEMORY) and use atomic adds.  Size up to 2^20,
+        // and with all sites in one element (maximal atomic contention)
+        int64_t n = std::min<int64_t>(lattice.volume(), 1 << 20);
+        for (int64_t size : {n, n / 3 + 1, (int64_t)1}) {
+            ReductionVector<Complex<double>> rv(size);
+            ReductionVector<int64_t> rc(size);
+            onsites (ALL) {
+                int64_t idx = SiteIndex(X.coordinates()).value % size;
+                rv[idx] += Complex<double>(1, idx);
+                rc[idx] += 1;
+            }
+            int64_t err = 0;
+            for (int64_t i = 0; i < size; i++) {
+                int64_t expect = lattice.volume() / size + (i < lattice.volume() % size ? 1 : 0);
+                if (rc[i] != expect || rv[i] != Complex<double>(expect, expect * i))
+                    err++;
+            }
+            report_pass("Large ReductionVector, size " + hila::prettyprint(size) +
+                            ", wrong elements " + hila::prettyprint(err),
+                        err, 1e-15);
+        }
+    }
+
+    {
 
         constexpr int N = 5;
 

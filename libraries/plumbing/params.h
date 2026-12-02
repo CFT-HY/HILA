@@ -194,7 +194,12 @@
 ///      }
 /// \endcode
 ///
-/// GPU_VECTOR_REDUCTION_THREAD_BLOCKS = 0 or undefined means that the thread block number is not
+/// The copies are used only if they take at most GPU_VECTOR_REDUCTION_MAX_MEMORY bytes (all
+/// ReductionVectors of the loop together), otherwise the loop uses atomic operations on a single
+/// copy.  This is decided at run time, separately for each loop.  ReductionVector products
+/// (`rv[i] *= ..`) always use atomic operations.
+///
+/// GPU_VECTOR_REDUCTION_THREAD_BLOCKS = 0 means that the thread block number is not
 /// restricted and only a single histogram is used with atomic operations (atomicAdd).  This
 /// can be slower, but the performance is GPU hardware/driver dependent.  In some
 /// cases GPU_VECTOR_REDUCTION_THREAD_BLOCKS = 0 turns out to be faster.
@@ -203,6 +208,14 @@
 
 #ifndef GPU_VECTOR_REDUCTION_THREAD_BLOCKS
 #define GPU_VECTOR_REDUCTION_THREAD_BLOCKS 32
+#endif
+
+/// GPU_VECTOR_REDUCTION_MAX_MEMORY: max. memory (bytes) of the per-thread ReductionVector copies,
+/// see GPU_VECTOR_REDUCTION_THREAD_BLOCKS.  Default 32 MB: on RTX 4080 atomics were faster already
+/// for 1000 elements (copies 66-262 MB), copies faster for 100 elements (26 MB)
+
+#ifndef GPU_VECTOR_REDUCTION_MAX_MEMORY
+#define GPU_VECTOR_REDUCTION_MAX_MEMORY (32UL * 1024 * 1024)
 #endif
 
 
