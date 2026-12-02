@@ -8,7 +8,7 @@
 /// Method:
 ///  1. each MPI rank sums its own sites into an array over the kept directions.
 ///     The array covers only the rank's own range of the kept coordinates.  On GPUs
-///     a kernel adds the sites atomically to a single device array (gpu_projection.h),
+///     a kernel sums each element with one thread block (gpu_projection.h, deterministic),
 ///     on CPUs the sum is a node-local ReductionVector, which is a single array there.
 ///  2. ranks with the same position in the node grid in the kept directions
 ///     form a sub-communicator, and an MPI_Reduce collects the sum to its lowest rank.
@@ -47,8 +47,8 @@ std::vector<T> projection_local_sum(const Field<T, BC> &f, const CoordinateVecto
                                     int64_t n_local) {
 
 #if defined(CUDA) || defined(HIP)
-    // ReductionVector on GPUs may use N_blocks*N_threads copies of the array, use
-    // a kernel with atomic adds instead
+    // ReductionVector on GPUs may use N_blocks*N_threads copies of the array or atomics
+    // (non-deterministic), use a kernel which sums each element with a thread block
     return gpu_projection_local_sum(f, lo, hi, stride, n_local);
 #else
 

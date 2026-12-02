@@ -1088,9 +1088,11 @@ void test_projection() {
             ref_abs.reduce();
 
             auto p = f.get_projection(dirs, cmin, cmax);
+            // the result must be the same in every evaluation (no atomics on GPUs)
+            auto p2 = f.get_projection(dirs, cmin, cmax);
 
             if_rank0 () {
-                if (p.size() != n) {
+                if (p.size() != n || p2 != p) {
                     maxerr = 1;
                 } else {
                     Complex<double> psum = 0, pphase = 0;
