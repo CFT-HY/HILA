@@ -2335,7 +2335,14 @@ void test_output_flags() {
 
 int main(int argc, char **argv) {
 
+    hila::cmdline.add_flag("-no_io", "skip the Field file I/O tests (they write files of "
+                                     "the size of a few Fields)",
+                           "", 0);
+
     hila::initialize(argc, argv);
+
+    // Field file I/O tests are on by default
+    bool do_io_tests = !hila::cmdline.flag_present("-no_io");
 
     hila::input par("parameters");
 
@@ -2377,9 +2384,13 @@ int main(int argc, char **argv) {
     test_matrix_algebra();
     test_extended();
     test_clusters();
-    test_field_io();
-    test_hdf5_output();
-    test_output_flags();
+    if (do_io_tests) {
+        test_field_io();
+        test_hdf5_output();
+        test_output_flags();
+    } else {
+        hila::out0 << "Field I/O tests skipped (-no_io)\n";
+    }
     test_blocking();
     test_spectraldensity_blocking();
 
