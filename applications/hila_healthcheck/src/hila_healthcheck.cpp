@@ -1025,28 +1025,42 @@ void test_projection() {
                 cmax = smax;
             }
 
-            // reference: ReductionVector over the kept directions
+            // Reference: checksums over all sites, which need no memory proportional to the
+            // projection size (lattice may be large):
+            //   total sum, and sum with a phase exp(i a idx) depending on the projection index.
+            // Errors are relative to the sum of |f|.
             CoordinateVector stride = 0;
-            int n = 1;
+            int64_t n = 1;
             foralldir (d) {
                 if (!(mask & (1 << d))) {
                     stride[d] = n;
                     n *= cmax[d] - cmin[d] + 1;
                 }
             }
-            ReductionVector<Complex<double>> rv(n);
+            constexpr double phase_a = 0.7310585786300049;
+            Reduction<Complex<double>> ref_sum = 0, ref_phase = 0;
+            Reduction<double> ref_abs = 0;
+            ref_sum.delayed();
+            ref_phase.delayed();
+            ref_abs.delayed();
             onsites (ALL) {
                 CoordinateVector c = X.coordinates();
                 bool inside = true;
-                int idx = 0;
+                int64_t idx = 0;
                 foralldir (d) {
                     if (c[d] < cmin[d] || c[d] > cmax[d])
                         inside = false;
                     idx += (c[d] - cmin[d]) * stride[d];
                 }
-                if (inside)
-                    rv[idx] += f[X];
+                if (inside) {
+                    ref_sum += f[X];
+                    ref_phase += f[X] * expi(phase_a * idx);
+                    ref_abs += abs(f[X]);
+                }
             }
+            ref_sum.reduce();
+            ref_phase.reduce();
+            ref_abs.reduce();
 
             auto p = f.get_projection(dirs, cmin, cmax);
 
@@ -1054,8 +1068,14 @@ void test_projection() {
                 if (p.size() != n) {
                     maxerr = 1;
                 } else {
-                    for (int i = 0; i < n; i++)
-                        maxerr = std::max(maxerr, abs(p[i] - rv[i]) / (1 + abs(rv[i])));
+                    Complex<double> psum = 0, pphase = 0;
+                    for (int64_t i = 0; i < n; i++) {
+                        psum += p[i];
+                        pphase += p[i] * expi(phase_a * i);
+                    }
+                    double norm = 1 + ref_abs.value();
+                    maxerr = std::max(maxerr, abs(psum - ref_sum.value()) / norm);
+                    maxerr = std::max(maxerr, abs(pphase - ref_phase.value()) / norm);
                 }
             }
 
@@ -1067,12 +1087,12 @@ void test_projection() {
                     std::ifstream in(fname, std::ios::binary);
                     std::vector<Complex<double>> b(n);
                     in.read((char *)b.data(), n * sizeof(Complex<double>));
-                    if (!in || in.peek() != EOF) {
+                    if (!in || in.peek() != EOF || p.size() != n) {
                         maxerr_bin = 1;
                     } else {
-                        for (int i = 0; i < n; i++)
-                            maxerr_bin =
-                                std::max(maxerr_bin, abs(b[i] - rv[i]) / (1 + abs(rv[i])));
+                        // compare with get_projection, checked above
+                        for (int64_t i = 0; i < n; i++)
+                            maxerr_bin = std::max(maxerr_bin, abs(b[i] - p[i]));
                     }
                     in.close();
                     std::remove(fname.c_str());

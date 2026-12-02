@@ -588,7 +588,9 @@ Here
 
 The projection does not need a full copy of the result on every rank, unlike
 a `ReductionVector` over the kept coordinates. Each MPI rank sums only its own sites
-(using a node-local ReductionVector), and the ranks sharing the same range of the
+into an array covering its own range of the kept coordinates (on GPUs with atomic
+additions to a single device array, so the memory use does not depend on
+`GPU_VECTOR_REDUCTION_THREAD_BLOCKS`), and the ranks sharing the same range of the
 kept coordinates add up their sums with `MPI_Reduce`. Rank 0 collects the
 result in slabs along the highest kept direction; the writers write each slab
 directly, so rank 0 holds only one slab at a time.  `get_projection()` returns the

@@ -6,9 +6,10 @@
 /// Field<T>::get_projection(), write_projection() and write_projection_binary().
 ///
 /// Method:
-///  1. each MPI rank sums its own sites into an array over the kept directions,
-///     using a node-local ReductionVector (works on CPU and GPU).  The array covers
-///     only the rank's own range of the kept coordinates.
+///  1. each MPI rank sums its own sites into an array over the kept directions.
+///     The array covers only the rank's own range of the kept coordinates.  On GPUs
+///     a kernel adds the sites atomically to a single device array (gpu_projection.h),
+///     on CPUs the sum is a node-local ReductionVector, which is a single array there.
 ///  2. ranks with the same position in the node grid in the kept directions
 ///     form a sub-communicator, and an MPI_Reduce collects the sum to its lowest rank.
 ///  3. rank 0 receives the pieces one slab at a time (slab = one node division in the
@@ -20,9 +21,21 @@
 #include "plumbing/field_io.h"
 #include "plumbing/reductionvector.h"
 
+#if defined(CUDA) || defined(HIP)
+#include "plumbing/backend_gpu/gpu_projection.h"
+#endif
+
 #include <algorithm>
 
 namespace hila {
+
+#if (defined(CUDA) || defined(HIP)) && defined(HILAPP)
+// defined in backend_gpu/gpu_projection.h, which hilapp does not read
+template <typename T, typename BC>
+std::vector<T> gpu_projection_local_sum(const Field<T, BC> &f, const CoordinateVector &lo,
+                                        const CoordinateVector &hi,
+                                        const CoordinateVector &stride, int64_t n_local);
+#endif
 
 /// @internal
 /// Sum the field over the sites of this rank inside the box [lo, hi].
@@ -31,7 +44,13 @@ namespace hila {
 template <typename T, typename BC>
 std::vector<T> projection_local_sum(const Field<T, BC> &f, const CoordinateVector &lo,
                                     const CoordinateVector &hi, const CoordinateVector &stride,
-                                    int n_local) {
+                                    int64_t n_local) {
+
+#if defined(CUDA) || defined(HIP)
+    // ReductionVector on GPUs may use N_blocks*N_threads copies of the array, use
+    // a kernel with atomic adds instead
+    return gpu_projection_local_sum(f, lo, hi, stride, n_local);
+#else
 
     ReductionVector<T> rv(n_local);
     rv.node_local();
@@ -50,6 +69,7 @@ std::vector<T> projection_local_sum(const Field<T, BC> &f, const CoordinateVecto
     }
 
     return std::vector<T>(rv.begin(), rv.end());
+#endif
 }
 
 } // namespace hila
