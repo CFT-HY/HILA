@@ -27,6 +27,14 @@ struct timer_value {
 /// All timer values are automatically reported on program exit (hila::finishrun calls
 /// report_timers())
 ///
+/// On GPUs the timing mode is set by GPU_TIMERS (see params.h):
+///   GPU_TIMERS=0 : host clock only; asynchronous kernels are timed where the
+///                  GPU happens to be waited for
+///   GPU_TIMERS=1 : GPU events (default); measures the GPU timeline between start()
+///                  and stop() without synchronizing.  Pending intervals are added
+///                  to the timer when they complete, at the latest in value() or report()
+///   GPU_TIMERS=2 : synchronize the GPU at start() and stop(), host clock
+///
 /// Timer can be reset with
 ///       loop_timer.reset();
 ///
@@ -54,25 +62,44 @@ struct timer_value {
 // clang-format on
 
 
+struct gpu_timer_events; // GPU event bookkeeping, defined in timing.cpp
+
 class timer {
+  public:
+    /// gpu_timing: use GPU events with GPU_TIMERS=1 (default).
+    /// host_timing: always use the host clock (with GPU_TIMERS=2 still synchronized).
+    /// Use host_timing for timers around host-side operations (MPI calls, allocation),
+    /// which are frequent and need no GPU events.
+    enum timing_mode { gpu_timing, host_timing };
+
   private:
     double t_start, t_total;
     int64_t count; // need more than 32 bits
     std::string label;
     bool is_on, is_error;
+    timing_mode mode = gpu_timing;
+    bool interval_on_gpu = false;        // current start-stop interval uses GPU events
+    gpu_timer_events *gpu_ev = nullptr; // pending GPU event intervals (GPU_TIMERS == 1)
+
+    // add completed GPU intervals to t_total; then wait until at most max_pending remain
+    void resolve_gpu_events(size_t max_pending);
 
   public:
     // initialize timer to this timepoint
     timer() {
         init(nullptr);
     }
-    timer(const char *tag) {
+    timer(const char *tag, timing_mode m = gpu_timing) : mode(m) {
         init(tag);
     }
 
     ~timer() {
         remove();
     }
+
+    // timers own GPU event state, no copies
+    timer(const timer &) = delete;
+    timer &operator=(const timer &) = delete;
 
     void init(const char *tag);
     void remove();
@@ -86,6 +113,9 @@ class timer {
 };
 
 void report_timers();
+
+/// Called after the GPU device has been chosen: GPU event timers can be used after this
+void enable_gpu_timers();
 
 //////////////////////////////////////////////////////////////////
 // Prototypes

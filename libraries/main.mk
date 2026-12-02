@@ -34,8 +34,9 @@
 #%   GPU_CCL=1               - turn on NCCL/RCCL support for GPU communications (default: off)
 #%   GPU_SHMEM=1             - turn on NVSHMEM support for GPU communication (default: off)
 #%   GPU_OVERLAP_COMM=1      - enable overlapping GPU communications with computations (default: off)    
-#%   GPU_SYNCHRONIZE_TIMERS=1 - Synchronize timers with GPU kernels.
-#%         Provides accurate timing but possibly slightly slower (default: off)
+#%   GPU_TIMERS=<n>          - GPU timing mode of hila::timer: 0 = host clock only,
+#%         1 = GPU events, no synchronization (default), 2 = synchronize GPU at timer calls
+#%   GPU_SYNCHRONIZE_TIMERS=1 - old name for GPU_TIMERS=2
 
 
 # If "make clean", don't worry about targets, platforms and options
@@ -173,8 +174,12 @@ ifdef NO_INTERLEAVE
 HILAPP_OPTS += --no-interleave
 endif
 
+ifdef GPU_TIMERS
+HILA_OPTS += -DGPU_TIMERS=$(GPU_TIMERS)
+endif
+
 ifdef GPU_SYNCHRONIZE_TIMERS
-HILA_OPTS += -DGPU_SYNCHRONIZE_TIMERS
+HILA_OPTS += -DGPU_SYNCHRONIZE_TIMERS=$(GPU_SYNCHRONIZE_TIMERS)
 endif
 
 ifdef GPU_AWARE_COMM

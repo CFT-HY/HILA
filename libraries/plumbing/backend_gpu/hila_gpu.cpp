@@ -393,6 +393,8 @@ void backend_lattice_struct::setup(lattice_struct &lat) {
 
         gpuSetDevice(my_device);
 
+        // device chosen, GPU event timers can be used from now on
+        hila::enable_gpu_timers();
 
 #if defined(CUDA_MALLOC_ASYNC)
         // set memory pool
