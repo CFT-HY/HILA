@@ -2092,6 +2092,9 @@ void test_spectraldensity_blocking() {
     CoordinateVector blocking;
     blocking.fill(1);
     blocking[db] = 2;
+    // e.g. the vectorized (AVX) layouts cannot be blocked anisotropically
+    if (!lattice.can_block(blocking))
+        return;
 
     hila::print_dashed_line();
     hila::out0 << "Testing spectraldensity on lattice blocked by " << blocking << '\n';
