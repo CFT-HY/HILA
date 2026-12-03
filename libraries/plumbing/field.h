@@ -442,12 +442,9 @@ class Field {
     Field() {
 
         // put here some implementation checks for field vars
-#ifdef VECTORIZED
-        static_assert(sizeof(hila::arithmetic_type<T>) == 4 ||
-                          sizeof(hila::arithmetic_type<T>) == 8,
-                      "In vectorized arch (e.g. AVX2), only 4 or 8 byte (32 or 64 bit) numbers for "
-                      "Field<> implemented, sorry!");
-#endif
+        // In vectorized archs (AVX2, AVX512) Fields of other than 4 or 8 byte (32 or 64 bit)
+        // numbers are not vectorizable: they use the scalar layout, and the site loops
+        // accessing them are not vectorized
 #if defined(CUDA) || defined(HIP)
         static_assert(!std::is_same<hila::arithmetic_type<T>, long double>::value,
                       "Type 'long double' numbers in Field<> not supported by cuda/hip");
@@ -873,7 +870,11 @@ class Field {
         return fs->template get_vector<vecT>(i);
     }
     inline auto get_value_at_nb_site(Direction d, unsigned i) const {
-        return fs->get_element(fs->vector_lattice->site_neighbour(d, i));
+        if constexpr (hila::is_vectorizable_type<T>::value)
+            return fs->get_element(fs->vector_lattice->site_neighbour(d, i));
+        else
+            // non-vectorizable types use the scalar layout
+            return fs->get_element(fs->neighbours[d][i]);
     }
 #endif
 

@@ -88,7 +88,11 @@ inline void field_storage<T>::set_vector(const vecT &value, const unsigned i) {
 
 template <typename T>
 inline void field_storage<T>::set_element(const T &value, const unsigned idx) {
-    static_assert(hila::vector_info<T>::is_vectorizable);
+    if constexpr (!hila::vector_info<T>::is_vectorizable) {
+        // non-vectorizable types use the scalar layout
+        fieldbuf[idx] = value;
+        return;
+    } else {
     using basetype = typename hila::vector_info<T>::base_type;
     constexpr size_t elements = hila::vector_info<T>::elements;
     constexpr size_t vector_size = hila::vector_info<T>::vector_size;
@@ -101,6 +105,7 @@ inline void field_storage<T>::set_element(const T &value, const unsigned idx) {
     for (unsigned e = 0; e < elements; e++) {
         b[e * vector_size] = vp[e];
     }
+    }
 }
 
 /// get_element gathers one T-element from vectorized store
@@ -108,7 +113,10 @@ inline void field_storage<T>::set_element(const T &value, const unsigned idx) {
 
 template <typename T>
 inline T field_storage<T>::get_element(const unsigned idx) const {
-    static_assert(hila::vector_info<T>::is_vectorizable);
+    if constexpr (!hila::vector_info<T>::is_vectorizable) {
+        // non-vectorizable types use the scalar layout
+        return fieldbuf[idx];
+    } else {
     using basetype = typename hila::vector_info<T>::base_type;
     constexpr size_t elements = hila::vector_info<T>::elements;
     constexpr size_t vector_size = hila::vector_info<T>::vector_size;
@@ -125,6 +133,7 @@ inline T field_storage<T>::get_element(const unsigned idx) const {
         vp[e] = b[e * vector_size];
     }
     return value;
+    }
 }
 
 /// Fetch elements from the field to buffer using sites in index_list

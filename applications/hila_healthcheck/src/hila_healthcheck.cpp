@@ -1797,7 +1797,7 @@ void test_clusters() {
     }
 
     {
-#if NDIM > 2 && !defined(VECTORIZED)
+#if NDIM > 2
 
         Field<int> m;
 

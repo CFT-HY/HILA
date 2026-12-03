@@ -50,8 +50,8 @@
  * ...
  * hila::Clusters cl(colour, -1);    // sites with colour -1 are background
  * @endcode
- * With vectorized targets (AVX2, AVX512) Field elements must be 4 or 8 bytes, so use e.g.
- * Field<int> or VectorField<int> there instead of uint8_t.
+ * With vectorized targets (AVX2, AVX512) the site loops which access Fields of 1 or 2 byte types
+ * (e.g. uint8_t) are not vectorized; Field<int> is faster there.
  * ----------------------
  * Alternatively, using links:
  * ----------------------
@@ -137,7 +137,7 @@ namespace cluster_internal {
 
 /// connection mask of a site: bit d (d < NDIM) = connected to X+d, bit 7 = site is in a cluster
 #ifdef VECTORIZED
-using conn_t = uint32_t; // vectorized Fields need 4 or 8 byte elements
+using conn_t = uint32_t; // 4 or 8 byte Fields are vectorized
 #else
 using conn_t = uint8_t;
 #endif
