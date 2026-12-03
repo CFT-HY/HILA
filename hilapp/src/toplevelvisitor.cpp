@@ -996,7 +996,12 @@ bool TopLevelVisitor::handle_constant_ref(Expr *E) {
 #endif
 
         // Value is fine
-        std::string value = std::to_string(result.getExtValue());
+        // (unsigned values above INT64_MAX, e.g. ~uint64_t(0), do not fit getExtValue())
+        std::string value;
+        if (result.isUnsigned() && result.getActiveBits() > 63)
+            value = std::to_string(result.getZExtValue()) + "ULL";
+        else
+            value = std::to_string(result.getExtValue());
         writeBuf->replace(DRE->getSourceRange(), value);
 
         // llvm::errs() << "   INT CONST VALUE IS " << value << '\n';

@@ -20,7 +20,7 @@
 /// TYPICAL USE CASE: Increment all numbers to a new equal value when incompatible
 /// change is made.  This is the default below.
 
-#define HILA_SIGNATURE_NUMBER    14
+#define HILA_SIGNATURE_NUMBER    15
 
 // 10: philox RNG and LAYOUT_ON_THE_FLY code generation
 // 11: deep halo access f[X + k*dir] with HALO_DEPTH > 1
@@ -29,7 +29,8 @@
 //     (#pragma hila constant_memory), globals in namespaces
 // 14: GPU ReductionVector through hila_rv_accessor (runtime choice of per-thread copies or
 //     atomics, GPU_VECTOR_REDUCTION_MAX_MEMORY), sum_blocked_vectorreduction(.., ncopies)
-#define MINIMUM_HILAPP_SIGNATURE 14
-#define MINIMUM_HILA_SIGNATURE   14
+// 15: hilapp writes unsigned constants above INT64_MAX in GPU kernels with ULL (used to crash)
+#define MINIMUM_HILAPP_SIGNATURE 15
+#define MINIMUM_HILA_SIGNATURE   15
 
 #endif
