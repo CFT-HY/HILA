@@ -1820,7 +1820,9 @@ void test_clusters() {
             double sumsize =
                 fabs(cl[0].size() - (lattice.volume() / (lattice.size(e_x) * lattice.size(e_y)))) +
                 fabs(cl[1].size() - (lattice.volume() / (lattice.size(e_x) * lattice.size(e_z)))) +
-                fabs(cl[2].size() - 1 * 3 * 3);
+                fabs(cl[2].size() - 1 * 3 * 3 * (lattice.volume() / (lattice.size(e_x) *
+                                                                       lattice.size(e_y) *
+                                                                       lattice.size(e_z))));
             report_pass("Cluster test: cluster sizes ", sumsize, 1e-10);
 
             double types = abs(cl[0].type() - 1) + abs(cl[1].type() - 2) + abs(cl[2].type() - 3);
@@ -1897,6 +1899,179 @@ void test_clusters() {
     }
 }
 //--------------------------------------------------------------------------------
+
+/// Reference cluster labels by label propagation: smallest SiteIndex value of the cluster,
+/// hila::Clusters::background_label for background sites.  Slow (iterates ~ cluster diameter
+/// times), but simple.
+template <typename T>
+Field<uint64_t> reference_cluster_labels(const Field<T> &type, T bg) {
+    Field<uint64_t> lab, nl;
+    onsites (ALL) {
+        if (type[X] != bg)
+            lab[X] = SiteIndex(X.coordinates()).value;
+        else
+            lab[X] = hila::Clusters::background_label;
+    }
+    int64_t changed;
+    do {
+        changed = 0;
+        onsites (ALL) {
+            uint64_t c = lab[X];
+            if (type[X] != bg) {
+                for (Direction d = e_x; d < NDIRS; ++d) {
+                    if (type[X + d] == type[X] && lab[X + d] < c)
+                        c = lab[X + d];
+                }
+            }
+            if (c < lab[X])
+                changed += 1;
+            nl[X] = c;
+        }
+        lab = nl;
+    } while (changed > 0);
+    return lab;
+}
+
+/// Reference labels of bond clusters: link[d][X] != 0 connects X and X+d
+/// (direction loops outside the site loops, link[d] with site loop d does not vectorize)
+Field<uint64_t> reference_link_cluster_labels(const VectorField<int> &link) {
+    Field<uint64_t> lab, nl;
+    Field<int> active = 0;
+    foralldir (d) {
+        onsites (ALL) {
+            if (link[d][X] != 0 || link[d][X - d] != 0)
+                active[X] = 1;
+        }
+    }
+    onsites (ALL) {
+        if (active[X] != 0)
+            lab[X] = SiteIndex(X.coordinates()).value;
+        else
+            lab[X] = hila::Clusters::background_label;
+    }
+    int64_t changed;
+    do {
+        nl = lab;
+        foralldir (d) {
+            onsites (ALL) {
+                uint64_t c = nl[X];
+                if (link[d][X] != 0 && lab[X + d] < c)
+                    c = lab[X + d];
+                if (link[d][X - d] != 0 && lab[X - d] < c)
+                    c = lab[X - d];
+                nl[X] = c;
+            }
+        }
+        changed = 0;
+        onsites (ALL) {
+            if (nl[X] < lab[X])
+                changed += 1;
+        }
+        lab = nl;
+    } while (changed > 0);
+    return lab;
+}
+
+/// compare cluster labels with the reference: number of differing sites, and check that
+/// the cluster list is consistent (number of clusters, total size)
+int64_t compare_cluster_labels(const hila::Clusters &cl, const Field<uint64_t> &ref) {
+    int64_t diff = 0, nroots = 0, nsites = 0;
+    const auto &lab = cl.get_labels();
+    onsites (ALL) {
+        if (lab[X] != ref[X])
+            diff += 1;
+        if (ref[X] == SiteIndex(X.coordinates()).value)
+            nroots += 1;
+        if (ref[X] != hila::Clusters::background_label)
+            nsites += 1;
+    }
+    int64_t total = 0;
+    for (size_t i = 0; i < cl.number(); i++)
+        total += cl[i].size();
+    if (cl.number() != nroots || total != nsites)
+        diff += 1;
+    return diff;
+}
+
+/**
+ * @brief Cluster finding on random fields, compared with label propagation
+ */
+void test_clusters_random() {
+
+    // site percolation thresholds for the colour field test
+#if NDIM == 2
+    constexpr double pc = 0.5927;
+#elif NDIM == 3
+    constexpr double pc = 0.3116;
+#else
+    constexpr double pc = 0.1969;
+#endif
+
+    {
+        // one colour at the percolation threshold, and 3 colours, background -1
+        for (int ncol : {1, 3}) {
+            Field<int> col;
+            double p = (ncol == 1) ? pc : 0.6;
+            onsites (ALL) {
+                if (hila::random() < p)
+                    col[X] = hila::random() * ncol;
+                else
+                    col[X] = -1;
+            }
+            hila::Clusters cl(col, -1);
+            auto ref = reference_cluster_labels(col, -1);
+            int64_t diff = compare_cluster_labels(cl, ref);
+
+            // types of the clusters: type of the label site
+            int64_t terr = 0;
+            if (cl.number() > 0) {
+                for (int k : {0, (int)cl.number() / 2, (int)cl.number() - 1}) {
+                    SiteIndex s(cl[k].label());
+                    if (col.get_element(s.coordinates()) != cl[k].type())
+                        terr++;
+                }
+            }
+
+            report_pass("Clusters of random field, " + std::to_string(ncol) + " colours, " +
+                            std::to_string(cl.number()) + " clusters",
+                        diff + terr, 1e-10);
+        }
+    }
+
+    {
+        // bond clusters at p = 0.25 (near 3d bond percolation)
+        VectorField<int> link;
+        foralldir (d) {
+            onsites (ALL) {
+                link[d][X] = (hila::random() < 0.25) ? 1 : 0;
+            }
+        }
+        hila::Clusters cl(link);
+        auto ref = reference_link_cluster_labels(link);
+        report_pass("Link clusters of random links, " + std::to_string(cl.number()) + " clusters",
+                    compare_cluster_labels(cl, ref), 1e-10);
+    }
+
+    {
+        // two neighbouring lines of links without links between them: 2 clusters
+        VectorField<int> link = 0;
+        onsites (ALL) {
+            auto c = X.coordinates();
+            bool on = (c[e_y] == 0 || c[e_y] == 1);
+            for (int d = 2; d < NDIM; d++)
+                if (c[d] != 0)
+                    on = false;
+            if (on)
+                link[e_x][X] = 1;
+        }
+        hila::Clusters cl(link);
+        int64_t err = (cl.number() != 2);
+        if (!err)
+            err = std::abs(cl[0].size() - lattice.size(e_x)) +
+                  std::abs(cl[1].size() - lattice.size(e_x));
+        report_pass("Link clusters: neighbouring unconnected lines", err, 1e-10);
+    }
+}
 
 /**
  * @brief Test k_binning on an anisotropically blocked lattice
@@ -2311,7 +2486,7 @@ void test_output_flags() {
     // VTKHDF: flag vtk implies hdf5, conflicts with ascii/binary, implied by name *.vtkhdf
     using namespace hila::io;
     bool vtk_flags_ok = output_format(vtk, "a.dat") == hdf5 &&
-                        output_format(vtk | to_float, "a.h5") == hdf5 &&
+                        output_format(vtk | hila::io::to_float, "a.h5") == hdf5 &&
                         output_format(vtk | binary, "a.dat") == none &&
                         output_format(none, "a.vtkhdf") == hdf5 &&
                         output_format(none, "a.hdf") == hdf5 && is_vtk_output(none, "a.vtkhdf") &&
@@ -2321,7 +2496,7 @@ void test_output_flags() {
     // 2d slice (x, y) in VTKHDF format, data identical to the binary slice
     const std::string fvtk = "hila_flags.vtkhdf";
     f.write_slice_binary(fb, slice, true);
-    f.write_slice(fvtk, slice, to_float);
+    f.write_slice(fvtk, slice, hila::io::to_float);
     report_pass("Output flags: write_slice(\"*.vtkhdf\") to_float",
                 hdf5_dataset_matches(fvtk, fb) ? 0 : 1, 0.5);
 
@@ -2386,6 +2561,7 @@ int main(int argc, char **argv) {
     test_matrix_algebra();
     test_extended();
     test_clusters();
+    test_clusters_random();
     if (do_io_tests) {
         test_field_io();
         test_hdf5_output();
