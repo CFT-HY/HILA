@@ -17,6 +17,7 @@
 
 #include "plumbing/field.h"
 #include "plumbing/backend_gpu/gpu_templated_ops.h"
+#include <cstring>
 
 namespace hila {
 
@@ -99,6 +100,16 @@ std::vector<T> gpu_projection_local_sum(const Field<T, BC> &f, const CoordinateV
     std::vector<T> res(n_local);
     if (n_local == 0)
         return res;
+
+    // the rank may have no sites inside the range in a projected direction (hi < lo there;
+    // n_local counts only the kept directions): the sums are zero
+    for (int d = 0; d < NDIM; d++) {
+        if (box.ext[d] <= 0) {
+            // all-zero bytes are zeros of the arithmetic types
+            std::memset((void *)res.data(), 0, n_local * sizeof(T));
+            return res;
+        }
+    }
 
     unsigned *map = nullptr;
 #ifdef GPU_OVERLAP_COMM
