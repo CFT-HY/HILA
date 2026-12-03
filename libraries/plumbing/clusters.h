@@ -297,7 +297,7 @@ class Clusters {
     };
 
 
-    inline void make_local_clist();
+    void make_local_clist(); // defined below, inline
 
     void assert_cl_index(size_t i) const {
         if (i >= clist.size()) {
