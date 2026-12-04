@@ -40,14 +40,15 @@ enum Direction : unsigned {
     e_z_down,
     e_y_down,
     e_x_down,
-    NDIRECTIONS
+    NDIRECTIONS,
+    NONE
 };
 #elif NDIM == 3
-enum Direction : unsigned { e_x = 0, e_y, e_z, e_z_down, e_y_down, e_x_down, NDIRECTIONS };
+enum Direction : unsigned { e_x = 0, e_y, e_z, e_z_down, e_y_down, e_x_down, NDIRECTIONS, NONE };
 #elif NDIM == 2
-enum Direction : unsigned { e_x = 0, e_y, e_y_down, e_x_down, NDIRECTIONS };
+enum Direction : unsigned { e_x = 0, e_y, e_y_down, e_x_down, NDIRECTIONS, NONE };
 #elif NDIM == 1
-enum Direction : unsigned { e_x = 0, e_x_down, NDIRECTIONS };
+enum Direction : unsigned { e_x = 0, e_x_down, NDIRECTIONS, NONE };
 #endif
 
 /**
@@ -500,6 +501,16 @@ class CoordinateVector_t : public Vector<NDIM, T> {
             res += v.e(d) * this->e(d);
         return res;
     }
+
+#if NDIM == 3
+    CoordinateVector_t cross(const CoordinateVector_t &v) const {
+        return CoordinateVector_t{
+            this->e(e_y) * v.e(e_z) - this->e(e_z) * v.e(e_y), 
+            this->e(e_z) * v.e(e_x) - this->e(e_x) * v.e(e_z), 
+            this->e(e_x) * v.e(e_y) - this->e(e_y) * v.e(e_x)  
+        };
+    }
+#endif
 
     /**
      * @brief Positive mod for coordinate vector
