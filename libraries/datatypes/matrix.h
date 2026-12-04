@@ -1420,6 +1420,16 @@ class Matrix_t {
         return r;
     }
 
+    template <int p, typename S, typename R = hila::type_mul<T, S>>
+    Vector<3, R> cross(const Vector<p, S> &v) const {
+        static_assert(m == 1 && n == 3 && p == 3, "cross() product only for vectors of size 3");
+
+        return {this->e(1) * v.e(2) - this->e(2) * v.e(1),
+                this->e(2) * v.e(0) - this->e(0) * v.e(2),
+                this->e(0) * v.e(1) - this->e(1) * v.e(0)};
+    }
+
+
     // outer product - (*this) * rhs.dagger(), sizes (n,1) and (p,1)
     // gives n * p matrix
     // could be done as well by the above operation!

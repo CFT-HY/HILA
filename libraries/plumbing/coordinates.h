@@ -502,15 +502,6 @@ class CoordinateVector_t : public Vector<NDIM, T> {
         return res;
     }
 
-#if NDIM == 3
-    CoordinateVector_t cross(const CoordinateVector_t &v) const {
-        return CoordinateVector_t{
-            this->e(e_y) * v.e(e_z) - this->e(e_z) * v.e(e_y), 
-            this->e(e_z) * v.e(e_x) - this->e(e_x) * v.e(e_z), 
-            this->e(e_x) * v.e(e_y) - this->e(e_y) * v.e(e_x)  
-        };
-    }
-#endif
 
     /**
      * @brief Positive mod for coordinate vector
