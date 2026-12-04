@@ -299,6 +299,29 @@ class Clusters {
 
     void make_local_clist(); // defined below, inline
 
+    /// Timer "Cluster finding" of the label growth and classification.  find() calls
+    /// make_labels() and classify(): the timer runs only in the outermost call.
+    class timer_guard {
+        static hila::timer &timer() {
+            static hila::timer t("Cluster finding");
+            return t;
+        }
+        static int &depth() {
+            static int d = 0;
+            return d;
+        }
+
+      public:
+        timer_guard() {
+            if (depth()++ == 0)
+                timer().start();
+        }
+        ~timer_guard() {
+            if (--depth() == 0)
+                timer().stop();
+        }
+    };
+
     void assert_cl_index(size_t i) const {
         if (i >= clist.size()) {
             hila::out0 << "Incorrect cluster index " << i << ", there are only " << clist.size()
@@ -404,6 +427,7 @@ class Clusters {
     template <typename inttype, std::enable_if_t<std::is_integral<inttype>::value, int> = 0>
     void find(const Field<inttype> &type,
               const inttype bg = static_cast<inttype>(hila::Clusters::background)) {
+        timer_guard timing;
         make_labels(type, bg);
         classify(type);
     }
@@ -413,6 +437,7 @@ class Clusters {
     /// Sites without any links do not belong to any cluster.  The type of the clusters is 0.
     template <typename inttype, std::enable_if_t<std::is_integral<inttype>::value, int> = 0>
     void find(const VectorField<inttype> &link) {
+        timer_guard timing;
         assert_all_ranks_present();
         using cluster_internal::conn_t;
         Field<conn_t> conn = 0;
@@ -463,6 +488,7 @@ class Clusters {
     void make_labels(const Field<inttype> &type,
                      const inttype bg = static_cast<inttype>(hila::Clusters::background)) {
 
+        timer_guard timing;
         assert_all_ranks_present();
         using cluster_internal::conn_t;
         Field<conn_t> conn;
@@ -493,6 +519,7 @@ class Clusters {
     /// @param type the type field given to make_labels()
     template <typename inttype, std::enable_if_t<std::is_integral<inttype>::value, int> = 0>
     void classify(const Field<inttype> &type) {
+        timer_guard timing;
         start_classify();
 
         // The type of a cluster is the type of its label site.  The label site is on exactly
@@ -518,6 +545,7 @@ class Clusters {
 
     /// @brief classify without types (type of all clusters is 0)
     void classify() {
+        timer_guard timing;
         start_classify();
         finish_classify();
     }
