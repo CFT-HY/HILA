@@ -1996,6 +1996,38 @@ int64_t compare_cluster_labels(const hila::Clusters &cl, const Field<uint64_t> &
 /**
  * @brief Cluster finding on random fields, compared with label propagation
  */
+/// check hila::Clusters links(): the total over the clusters and the links of 3 clusters,
+/// counted directly.  joined[d][X] != 0 if the sites X and X + d are joined.
+int64_t check_cluster_links(const hila::Clusters &cl, const VectorField<int> &joined) {
+    const auto &lab = cl.get_labels();
+    int64_t err = 0, total = 0, nl = 0;
+    for (size_t i = 0; i < cl.number(); i++)
+        total += cl[i].links();
+    foralldir (d) {
+        onsites (ALL) {
+            if (joined[d][X] != 0)
+                nl += 1;
+        }
+    }
+    if (total != nl)
+        err++;
+    if (cl.number() > 0) {
+        for (size_t k : {(size_t)0, cl.number() / 2, cl.number() - 1}) {
+            uint64_t L = cl[k].label();
+            int64_t c = 0;
+            foralldir (d) {
+                onsites (ALL) {
+                    if (joined[d][X] != 0 && lab[X] == L)
+                        c += 1;
+                }
+            }
+            if (c != cl[k].links())
+                err++;
+        }
+    }
+    return err;
+}
+
 void test_clusters_random() {
 
     // site percolation thresholds for the colour field test
@@ -2032,9 +2064,18 @@ void test_clusters_random() {
                 }
             }
 
+            // links: neighbouring sites of the same colour
+            VectorField<int> joined;
+            foralldir (d) {
+                onsites (ALL) {
+                    joined[d][X] = (col[X] != -1 && col[X + d] == col[X]) ? 1 : 0;
+                }
+            }
+            int64_t lerr = check_cluster_links(cl, joined);
+
             report_pass("Clusters of random field, " + std::to_string(ncol) + " colours, " +
                             std::to_string(cl.number()) + " clusters",
-                        diff + terr, 1e-10);
+                        diff + terr + lerr, 1e-10);
         }
     }
 
@@ -2049,7 +2090,7 @@ void test_clusters_random() {
         hila::Clusters cl(link);
         auto ref = reference_link_cluster_labels(link);
         report_pass("Link clusters of random links, " + std::to_string(cl.number()) + " clusters",
-                    compare_cluster_labels(cl, ref), 1e-10);
+                    compare_cluster_labels(cl, ref) + check_cluster_links(cl, link), 1e-10);
     }
 
     {
@@ -2066,9 +2107,12 @@ void test_clusters_random() {
         }
         hila::Clusters cl(link);
         int64_t err = (cl.number() != 2);
+        // closed lines: as many links as sites
         if (!err)
             err = std::abs(cl[0].size() - lattice.size(e_x)) +
-                  std::abs(cl[1].size() - lattice.size(e_x));
+                  std::abs(cl[1].size() - lattice.size(e_x)) +
+                  std::abs(cl[0].links() - lattice.size(e_x)) +
+                  std::abs(cl[1].links() - lattice.size(e_x));
         report_pass("Link clusters: neighbouring unconnected lines", err, 1e-10);
     }
 }

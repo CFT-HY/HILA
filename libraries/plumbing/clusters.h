@@ -90,7 +90,9 @@
  * i.e. `cluster[i]` returns a const reference to cluster number i
  *
  * Properties can be queried by functions
- * int64_t hila::Clusters::cluster_ref::size() - the size of cluster
+ * int64_t hila::Clusters::cluster_ref::size() - the size of cluster (number of sites)
+ * int64_t hila::Clusters::cluster_ref::links() - number of nearest-neighbour links inside the
+ *     cluster: non-zero links for link clusters, neighbouring site pairs for colour clusters
  * int64_t hila::Clusters::cluster_ref::area() - the surface area of cluster
  * std::vector<SiteIndex> hila::Clusters::cluster_ref::sites() - vector of cluster sites
  * int64_t hila::Clusters::cluster_ref::type() - the type (colour) of the cluster, 0 for links
@@ -143,6 +145,11 @@ using conn_t = uint8_t;
 #endif
 constexpr conn_t active_bit = 0x80;
 
+/// in classify, the number of links of a site (0..NDIM) is packed to the low bits of the
+/// sort key: key = label << link_bits | links (labels are smaller than the volume)
+constexpr int link_bits = 3;
+static_assert(NDIM < (1 << link_bits), "too many dimensions for the link count");
+
 /// union-find over the on-node connections given by conn.  labels must contain the
 /// SiteIndex value of each active site; on return they contain the smallest SiteIndex value
 /// of each node-local connected set.  Returns the root (local site index) of each site,
@@ -189,10 +196,14 @@ class Clusters {
     // label of each site: the smallest SiteIndex value of the cluster
     Field<uint64_t> labels;
 
+    // number of connections of each site to the + directions, for the link counts
+    Field<cluster_internal::conn_t> nlinks;
+
     struct cl_struct {
         uint64_t label;
         int64_t size;
         int64_t type;
+        int64_t links;
     };
 
     // clist vector contains information for all clusters
@@ -221,6 +232,14 @@ class Clusters {
         /// Each cluster has unique 64-bit label, the smallest SiteIndex value of its sites
         uint64_t label() const {
             return clusters.clist[index].label;
+        }
+
+        /// @brief return the number of nearest-neighbour links inside the cluster: for link
+        /// clusters the number of non-zero links, for colour clusters the number of
+        /// neighbouring site pairs.  E.g. a closed loop of links has as many links as sites,
+        /// but a loop which crosses itself has more links than sites.
+        int64_t links() const {
+            return clusters.clist[index].links;
         }
 
         /// @brief returns the area of the cluster
@@ -299,6 +318,22 @@ class Clusters {
 
     void make_local_clist(); // defined below, inline
 
+    /// local cluster list from the runs of equal sort keys (label << link_bits | links of
+    /// the site), in increasing key order; background sites (key background_label) skipped
+    void clist_from_runs(const uint64_t *keys, const unsigned *counts, size_t nruns) {
+        clist.clear();
+        for (size_t i = 0; i < nruns; i++) {
+            if (keys[i] == hila::Clusters::background_label)
+                continue;
+            uint64_t label = keys[i] >> cluster_internal::link_bits;
+            int64_t nl = keys[i] & ((1 << cluster_internal::link_bits) - 1);
+            if (clist.size() == 0 || clist.back().label != label)
+                clist.push_back({label, 0, 0, 0});
+            clist.back().size += counts[i];
+            clist.back().links += nl * counts[i];
+        }
+    }
+
     /// Timer "Cluster finding" of the label growth and classification.  find() calls
     /// make_labels() and classify(): the timer runs only in the outermost call.
     class timer_guard {
@@ -334,6 +369,14 @@ class Clusters {
     void make_labels_from_connections(const Field<cluster_internal::conn_t> &conn) {
 
         assert_all_ranks_present();
+
+        // links to the + directions of each site
+        onsites (ALL) {
+            cluster_internal::conn_t c = 0;
+            foralldir (d)
+                c += (conn[X] >> (int)d) & 1;
+            nlinks[X] = c;
+        }
 
         // start from the SiteIndex of each active site
         onsites (ALL) {
@@ -594,6 +637,7 @@ class Clusters {
                     } else if (clist[i].label == clist_n[n].label) {
                         merged.push_back(clist[i++]);
                         merged.back().size += clist_n[n].size;
+                        merged.back().links += clist_n[n].links;
                         merged.back().type += clist_n[n++].type; // type is set on one rank
 
                     } else {
@@ -901,58 +945,86 @@ inline void free_roots(unsigned *root) {
 } // namespace cluster_internal
 
 
+namespace cluster_internal {
+
+/// sort keys in place of the labels, see link_bits
+__global__ void pack_link_keys_kernel(uint64_t *label, const conn_t *nl, unsigned n) {
+    unsigned i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < n) {
+        uint64_t l = label[i];
+        if (l != hila::Clusters::background_label)
+            label[i] = (l << link_bits) | nl[i];
+    }
+}
+
+__global__ void unpack_link_keys_kernel(uint64_t *label, unsigned n) {
+    unsigned i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < n) {
+        uint64_t l = label[i];
+        if (l != hila::Clusters::background_label)
+            label[i] = l >> link_bits;
+    }
+}
+
+} // namespace cluster_internal
+
 inline void Clusters::make_local_clist() {
 
-    // sort the labels and count the runs of equal labels.  Memory: labels are sorted to
-    // buf, and the temporary storage of the sort is reused for the run labels
-    const size_t volume = lattice->mynode.volume;
+    // Sort the keys (label and the links of the site) and count the runs of equal keys.
+    // The keys are made in place of the labels and restored after the sort.
+    // Memory: keys are sorted to buf, and the temporary storage of the sort is reused for
+    // the run keys
+    const unsigned volume = lattice->mynode.volume;
+    const unsigned blocks = (volume + N_threads - 1) / N_threads;
+    auto stream = hila::compute_stream();
+    uint64_t *lb = labels.field_buffer();
+
+    cluster_internal::pack_link_keys_kernel<<<blocks, N_threads, 0, stream>>>(
+        lb, nlinks.field_buffer(), volume);
+    check_device_error("cluster pack keys");
+    gpuStreamSynchronize(stream);
 
     uint64_t *buf;
     gpuMalloc(&buf, volume * sizeof(uint64_t));
 
     size_t sort_bytes = 0;
-    GPU_CHECK(gpucub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, labels.field_buffer(), buf,
-                                                volume));
+    GPU_CHECK(gpucub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, lb, buf, volume));
     void *big;
     gpuMalloc(&big, std::max(sort_bytes, volume * sizeof(uint64_t)));
-    GPU_CHECK(gpucub::DeviceRadixSort::SortKeys(big, sort_bytes, labels.field_buffer(), buf,
-                                                volume));
+    GPU_CHECK(gpucub::DeviceRadixSort::SortKeys(big, sort_bytes, lb, buf, volume));
 
-    uint64_t *d_labels = (uint64_t *)big;
-    unsigned *d_sizes, *d_num_clust;
-    gpuMalloc(&d_sizes, (volume + 1) * sizeof(unsigned));
-    d_num_clust = d_sizes + volume; // the last element
+    cluster_internal::unpack_link_keys_kernel<<<blocks, N_threads, 0, stream>>>(lb, volume);
+    check_device_error("cluster unpack keys");
+
+    uint64_t *d_keys = (uint64_t *)big;
+    unsigned *d_counts, *d_num_runs;
+    gpuMalloc(&d_counts, (volume + 1) * sizeof(unsigned));
+    d_num_runs = d_counts + volume; // the last element
 
     void *d_temp_storage = nullptr;
     size_t temp_storage_bytes = 0;
     GPU_CHECK(gpucub::DeviceRunLengthEncode::Encode(d_temp_storage, temp_storage_bytes, buf,
-                                                    d_labels, d_sizes, d_num_clust, volume));
+                                                    d_keys, d_counts, d_num_runs, volume));
     gpuMalloc(&d_temp_storage, temp_storage_bytes);
     GPU_CHECK(gpucub::DeviceRunLengthEncode::Encode(d_temp_storage, temp_storage_bytes, buf,
-                                                    d_labels, d_sizes, d_num_clust, volume));
+                                                    d_keys, d_counts, d_num_runs, volume));
     gpuFree(d_temp_storage);
 
-    unsigned nclusters;
-    gpuMemcpy(&nclusters, d_num_clust, sizeof(unsigned), gpuMemcpyDeviceToHost);
+    unsigned nruns;
+    gpuMemcpy(&nruns, d_num_runs, sizeof(unsigned), gpuMemcpyDeviceToHost);
 
-    std::vector<uint64_t> lbls(nclusters);
-    std::vector<unsigned> sizes(nclusters);
-    if (nclusters > 0) {
-        gpuMemcpy(lbls.data(), d_labels, sizeof(uint64_t) * nclusters, gpuMemcpyDeviceToHost);
-        gpuMemcpy(sizes.data(), d_sizes, sizeof(unsigned) * nclusters, gpuMemcpyDeviceToHost);
+    std::vector<uint64_t> keys(nruns);
+    std::vector<unsigned> counts(nruns);
+    if (nruns > 0) {
+        gpuMemcpy(keys.data(), d_keys, sizeof(uint64_t) * nruns, gpuMemcpyDeviceToHost);
+        gpuMemcpy(counts.data(), d_counts, sizeof(unsigned) * nruns, gpuMemcpyDeviceToHost);
     }
 
-    gpuFree(d_sizes);
+    gpuFree(d_counts);
     gpuFree(big);
     gpuFree(buf);
 
-    clist.resize(nclusters);
-    for (size_t i = 0; i < nclusters; i++) {
-        clist[i] = {lbls[i], (int64_t)sizes[i], 0};
-    }
-    // background sites are last
-    if (clist.size() > 0 && clist.back().label == hila::Clusters::background_label)
-        clist.pop_back();
+    clist_from_runs(keys.data(), counts.data(), nruns);
 }
 
 #else // CPU
@@ -1124,23 +1196,28 @@ inline void Clusters::make_local_clist() {
 
     const size_t volume = lattice->mynode.volume;
 
-    // labels of the sites in clusters
+    // sort keys (label and the links of the site, see link_bits) of the sites in clusters
     std::vector<uint64_t> lt;
     lt.reserve(volume);
     for (size_t i = 0; i < volume; i++) {
         uint64_t l = labels.fs->get_element(i);
         if (l != hila::Clusters::background_label)
-            lt.push_back(l);
+            lt.push_back((l << cluster_internal::link_bits) | nlinks.fs->get_element(i));
     }
     std::sort(lt.begin(), lt.end());
 
+    // runs of equal keys
+    std::vector<uint64_t> keys;
+    std::vector<unsigned> counts;
     size_t i = 0;
     while (i < lt.size()) {
         size_t istart = i;
         for (++i; i < lt.size() && lt[i] == lt[istart]; ++i)
             ;
-        clist.push_back({lt[istart], (int64_t)(i - istart), 0});
+        keys.push_back(lt[istart]);
+        counts.push_back(i - istart);
     }
+    clist_from_runs(keys.data(), counts.data(), keys.size());
 }
 
 #endif // CPU
