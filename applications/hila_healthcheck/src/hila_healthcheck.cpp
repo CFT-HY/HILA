@@ -2028,6 +2028,34 @@ int64_t check_cluster_links(const hila::Clusters &cl, const VectorField<int> &jo
     return err;
 }
 
+/// merge methods to test: on several ranks both explicitly (vectorized: always iterate)
+std::vector<hila::Clusters::merge_method> cluster_merge_methods() {
+#ifndef VECTORIZED
+    if (hila::number_of_nodes() > 1)
+        return {hila::Clusters::merge_method::iterate, hila::Clusters::merge_method::gather};
+#endif
+    return {hila::Clusters::merge_method::automatic};
+}
+
+std::string merge_name(const hila::Clusters &cl) {
+    auto &mi = cl.merge_info();
+    switch (mi.method) {
+    case hila::Clusters::merge_method::iterate:
+        return ", iterate " + std::to_string(mi.iterations);
+    case hila::Clusters::merge_method::gather:
+        return ", gather " + std::to_string(mi.pairs) + " pairs";
+    default:
+        return "";
+    }
+}
+
+/// the requested method was used
+int64_t check_merge_method(const hila::Clusters &cl, hila::Clusters::merge_method m) {
+    if (m == hila::Clusters::merge_method::automatic)
+        return 0;
+    return cl.merge_info().method != m;
+}
+
 void test_clusters_random() {
 
     // site percolation thresholds for the colour field test
@@ -2050,32 +2078,36 @@ void test_clusters_random() {
                 else
                     col[X] = -1;
             }
-            hila::Clusters cl(col, -1);
             auto ref = reference_cluster_labels(col, -1);
-            int64_t diff = compare_cluster_labels(cl, ref);
+            for (auto method : cluster_merge_methods()) {
+                hila::Clusters cl;
+                cl.set_merge_method(method);
+                cl.find(col, -1);
+                int64_t diff = compare_cluster_labels(cl, ref) + check_merge_method(cl, method);
 
-            // types of the clusters: type of the label site
-            int64_t terr = 0;
-            if (cl.number() > 0) {
-                for (int k : {0, (int)cl.number() / 2, (int)cl.number() - 1}) {
-                    SiteIndex s(cl[k].label());
-                    if (col.get_element(s.coordinates()) != cl[k].type())
-                        terr++;
+                // types of the clusters: type of the label site
+                int64_t terr = 0;
+                if (cl.number() > 0) {
+                    for (int k : {0, (int)cl.number() / 2, (int)cl.number() - 1}) {
+                        SiteIndex s(cl[k].label());
+                        if (col.get_element(s.coordinates()) != cl[k].type())
+                            terr++;
+                    }
                 }
-            }
 
-            // links: neighbouring sites of the same colour
-            VectorField<int> joined;
-            foralldir (d) {
-                onsites (ALL) {
-                    joined[d][X] = (col[X] != -1 && col[X + d] == col[X]) ? 1 : 0;
+                // links: neighbouring sites of the same colour
+                VectorField<int> joined;
+                foralldir (d) {
+                    onsites (ALL) {
+                        joined[d][X] = (col[X] != -1 && col[X + d] == col[X]) ? 1 : 0;
+                    }
                 }
-            }
-            int64_t lerr = check_cluster_links(cl, joined);
+                int64_t lerr = check_cluster_links(cl, joined);
 
-            report_pass("Clusters of random field, " + std::to_string(ncol) + " colours, " +
-                            std::to_string(cl.number()) + " clusters",
-                        diff + terr + lerr, 1e-10);
+                report_pass("Clusters of random field, " + std::to_string(ncol) + " colours, " +
+                                std::to_string(cl.number()) + " clusters" + merge_name(cl),
+                            diff + terr + lerr, 1e-10);
+            }
         }
     }
 
@@ -2087,10 +2119,17 @@ void test_clusters_random() {
                 link[d][X] = (hila::random() < 0.25) ? 1 : 0;
             }
         }
-        hila::Clusters cl(link);
         auto ref = reference_link_cluster_labels(link);
-        report_pass("Link clusters of random links, " + std::to_string(cl.number()) + " clusters",
-                    compare_cluster_labels(cl, ref) + check_cluster_links(cl, link), 1e-10);
+        for (auto method : cluster_merge_methods()) {
+            hila::Clusters cl;
+            cl.set_merge_method(method);
+            cl.find(link);
+            report_pass("Link clusters of random links, " + std::to_string(cl.number()) +
+                            " clusters" + merge_name(cl),
+                        compare_cluster_labels(cl, ref) + check_cluster_links(cl, link) +
+                            check_merge_method(cl, method),
+                        1e-10);
+        }
     }
 
     {

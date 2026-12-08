@@ -100,6 +100,10 @@
  *     SiteIndex(..).value of its sites.  The label Field (get_labels()) contains the label of
  *     each site, or hila::Clusters::background_label for sites not in any cluster.
  *
+ * void hila::Clusters::set_merge_method(merge_method m, int64_t limit) - how the clusters are
+ *     joined across MPI ranks (automatic / iterate / gather), call before find()
+ * const merge_info_t & hila::Clusters::merge_info() - statistics of the last rank merge
+ *
  * area() and sites() are expensive operators and must be called by all MPI ranks
  * Area is defined by the number of links where one end belongs to the cluster, another does not.
  *
@@ -125,9 +129,11 @@
  * @endcode
  *
  * Method: union-find (on GPUs with atomic operations) on the sites of each MPI rank, then
- * the clusters which cross rank boundaries are joined by iteratively exchanging labels across
- * the boundaries.  The number of passes over the lattice does not grow with the lattice size,
- * only with the number of rank domains a cluster passes through.
+ * the clusters which cross rank boundaries are joined.  If there are few links across the rank
+ * boundaries (e.g. strings), the connected pairs of rank-local pieces are collected to all ranks
+ * and joined at once; otherwise the labels are exchanged across the boundaries iteratively.
+ * The number of passes then grows with the number of rank domains a cluster passes through.
+ * See set_merge_method() and merge_info().
  */
 
 
@@ -179,6 +185,98 @@ void relabel_all(const unsigned *root, Field<uint64_t> &labels);
 
 void free_edges(boundary_edges &edges);
 
+/// The label pairs of the edges, (label of the local set, label across the edge), as a flat
+/// vector.  labels must be gathered.
+std::vector<uint64_t> edge_label_pairs(const boundary_edges &edges, const unsigned *root,
+                                       const Field<uint64_t> &labels);
+
+/// Set the root labels of the edge sites: label from[i] -> to[i] (from sorted).  The other
+/// sites get the labels of their roots in relabel_all()
+void map_root_labels(const boundary_edges &edges, const unsigned *root, Field<uint64_t> &labels,
+                     const std::vector<uint64_t> &from, const std::vector<uint64_t> &to);
+
+/// Global merge of the node-local sets: the label pairs of all ranks are collected to all
+/// ranks and joined with union-find.  Returns in from/to the new labels of the local sets
+/// which change (from sorted), and the global number of distinct pairs.
+/// pairs: (local label, label across) from edge_label_pairs.
+inline int64_t merge_label_pairs(const std::vector<uint64_t> &pairs, std::vector<uint64_t> &from,
+                                 std::vector<uint64_t> &to) {
+    const size_t ne = pairs.size() / 2;
+
+    // labels of the local sets with boundary edges
+    std::vector<uint64_t> local(ne);
+    for (size_t k = 0; k < ne; k++)
+        local[k] = pairs[2 * k];
+    std::sort(local.begin(), local.end());
+    local.erase(std::unique(local.begin(), local.end()), local.end());
+
+    // each edge is seen from both of its ranks, as (a, b) and (b, a): keep the one with a < b
+    std::vector<std::pair<uint64_t, uint64_t>> pv;
+    pv.reserve(ne);
+    for (size_t k = 0; k < ne; k++)
+        if (pairs[2 * k] < pairs[2 * k + 1])
+            pv.push_back({pairs[2 * k], pairs[2 * k + 1]});
+    std::sort(pv.begin(), pv.end());
+    pv.erase(std::unique(pv.begin(), pv.end()), pv.end());
+
+    // all pairs to all ranks
+    const int nn = hila::number_of_nodes();
+    int nmine = 2 * pv.size();
+    std::vector<int> cnt(nn), displ(nn);
+    MPI_Allgather(&nmine, 1, MPI_INT, cnt.data(), 1, MPI_INT, lattice->mpi_comm_lat);
+    int64_t total = 0;
+    for (int r = 0; r < nn; r++) {
+        displ[r] = total;
+        total += cnt[r];
+    }
+    std::vector<uint64_t> mine(nmine), all(total);
+    for (size_t k = 0; k < pv.size(); k++) {
+        mine[2 * k] = pv[k].first;
+        mine[2 * k + 1] = pv[k].second;
+    }
+    pv = {};
+    MPI_Allgatherv(mine.data(), nmine, MPI_UINT64_T, all.data(), cnt.data(), displ.data(),
+                   MPI_UINT64_T, lattice->mpi_comm_lat);
+    mine = {};
+
+    // union-find over the labels; the root is the smallest label of the set because the
+    // nodes are in label order
+    std::vector<uint64_t> node(all);
+    std::sort(node.begin(), node.end());
+    node.erase(std::unique(node.begin(), node.end()), node.end());
+    auto index = [&node](uint64_t l) {
+        return (size_t)(std::lower_bound(node.begin(), node.end(), l) - node.begin());
+    };
+    std::vector<size_t> parent(node.size());
+    for (size_t i = 0; i < parent.size(); i++)
+        parent[i] = i;
+    auto find_root = [&parent](size_t i) {
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
+    };
+    for (int64_t k = 0; k < total; k += 2) {
+        size_t a = find_root(index(all[k])), b = find_root(index(all[k + 1]));
+        if (a < b)
+            parent[b] = a;
+        else if (b < a)
+            parent[a] = b;
+    }
+
+    from.clear();
+    to.clear();
+    for (uint64_t l : local) {
+        uint64_t m = node[find_root(index(l))];
+        if (m != l) {
+            from.push_back(l);
+            to.push_back(m);
+        }
+    }
+    return total / 2;
+}
+
 #else
 
 /// Lower the labels of the node-local sets with the candidate labels cand from other ranks.
@@ -192,9 +290,32 @@ int64_t hook_roots(const unsigned *root, const Field<uint64_t> &cand, Field<uint
 
 class Clusters {
 
+  public:
+    /// @brief How the clusters which cross MPI rank boundaries are joined, see set_merge_method()
+    enum class merge_method {
+        automatic, ///< gather if the boundary links are at most the gather limit, else iterate
+        iterate,   ///< exchange labels across the rank boundaries until nothing changes
+        gather     ///< collect the boundary connections to all ranks, join in one step
+    };
+
+    /// @brief default limit of the boundary links for the automatic gather merge
+    static constexpr int64_t default_gather_limit = 1 << 21;
+
+    /// @brief statistics of the last rank merge, see merge_info()
+    struct merge_info_t {
+        merge_method method = merge_method::automatic; ///< method used (automatic: 1 rank)
+        int iterations = 0;         ///< label exchange passes (iterate)
+        int64_t boundary_links = 0; ///< links which cross rank boundaries (-1: vectorized)
+        int64_t pairs = 0;          ///< distinct pairs of rank-local sets joined (gather)
+    };
+
   private:
     // label of each site: the smallest SiteIndex value of the cluster
     Field<uint64_t> labels;
+
+    merge_method merge_mode = merge_method::automatic;
+    int64_t gather_limit = default_gather_limit;
+    merge_info_t minfo;
 
     // number of connections of each site to the + directions, for the link counts
     Field<cluster_internal::conn_t> nlinks;
@@ -389,8 +510,8 @@ class Clusters {
         // node-local clusters
         unsigned *root = cluster_internal::local_union_find(conn, labels);
 
-        // join the clusters across rank boundaries: take the smallest label of the
-        // connected neighbours on other ranks, lower the label of the local set
+        // join the clusters across rank boundaries
+        minfo = merge_info_t();
         if (hila::number_of_nodes() > 1) {
 #ifndef VECTORIZED
             // Only the sites with connections to other ranks take part.  The connection
@@ -398,23 +519,55 @@ class Clusters {
             foralldir (d)
                 conn.gather(-d, ALL);
             auto edges = cluster_internal::make_boundary_edges(conn);
-            int64_t changed;
-            do {
+            int64_t nedges = edges.n; // each boundary link is an edge on both of its ranks
+            hila::reduce_node_sum(nedges, true);
+            minfo.boundary_links = nedges / 2;
+
+            // the gathered pairs must fit in int counts
+            constexpr int64_t max_gather = 1LL << 29;
+            bool gather = (merge_mode == merge_method::gather ||
+                           (merge_mode == merge_method::automatic &&
+                            minfo.boundary_links <= gather_limit)) &&
+                          minfo.boundary_links <= max_gather;
+
+            if (gather) {
+                // the labels of the local sets across all edges to all ranks, union-find
+                // of the pairs, new labels to the local roots
+                minfo.method = merge_method::gather;
                 for (Direction d = e_x; d < NDIRS; ++d)
                     labels.start_gather(d, ALL);
                 for (Direction d = e_x; d < NDIRS; ++d)
                     labels.wait_gather(d, ALL);
-                changed = cluster_internal::hook_edges(edges, root, labels);
-                hila::reduce_node_sum(changed, true);
-            } while (changed > 0);
+                auto pairs = cluster_internal::edge_label_pairs(edges, root, labels);
+                std::vector<uint64_t> from, to;
+                minfo.pairs = cluster_internal::merge_label_pairs(pairs, from, to);
+                cluster_internal::map_root_labels(edges, root, labels, from, to);
+            } else {
+                // take the smallest label of the connected neighbours on other ranks,
+                // lower the label of the local set, until nothing changes
+                minfo.method = merge_method::iterate;
+                int64_t changed;
+                do {
+                    for (Direction d = e_x; d < NDIRS; ++d)
+                        labels.start_gather(d, ALL);
+                    for (Direction d = e_x; d < NDIRS; ++d)
+                        labels.wait_gather(d, ALL);
+                    changed = cluster_internal::hook_edges(edges, root, labels);
+                    hila::reduce_node_sum(changed, true);
+                    minfo.iterations++;
+                } while (changed > 0);
+            }
             cluster_internal::free_edges(edges);
             // the labels of the other sites from their roots
             cluster_internal::relabel_all(root, labels);
 #else
             // vectorized layout: candidate labels with a site loop
+            minfo.method = merge_method::iterate;
+            minfo.boundary_links = -1;
             Field<uint64_t> cand;
             int64_t changed;
             do {
+                minfo.iterations++;
                 onsites (ALL) {
                     uint64_t c = hila::Clusters::background_label;
                     if (conn[X] & cluster_internal::active_bit) {
@@ -497,6 +650,29 @@ class Clusters {
         classify();
     }
 
+
+    /// @brief Choose how the clusters which cross MPI rank boundaries are joined:
+    /// - merge_method::iterate: labels are exchanged across the rank boundaries until nothing
+    ///   changes.  The number of passes grows with the number of rank domains a cluster
+    ///   passes through in sequence; each pass exchanges the full label halo.
+    /// - merge_method::gather: the pairs of rank-local cluster pieces connected across the
+    ///   boundaries are collected to all ranks and joined at once.  Fixed number of
+    ///   communications, but the memory and work on each rank grow with the total number of
+    ///   boundary links.  Best for sparse clusters (strings, loops).
+    /// - merge_method::automatic (default): gather if the total number of links crossing rank
+    ///   boundaries is at most limit, otherwise iterate.
+    /// On vectorized targets (AVX) the merge always iterates.
+    void set_merge_method(merge_method m, int64_t limit = default_gather_limit) {
+        merge_mode = m;
+        gather_limit = limit;
+    }
+
+    /// @brief statistics of the last cluster finding: the method used to join the clusters
+    /// across ranks, the number of label exchange passes, links crossing rank boundaries and
+    /// the joined pairs (gather)
+    const merge_info_t &merge_info() const {
+        return minfo;
+    }
 
     /// @brief number of clusters found
     size_t number() const {
@@ -938,6 +1114,76 @@ inline void free_edges(boundary_edges &e) {
     e.n = 0;
 }
 
+__global__ void uf_edge_pairs_kernel(const unsigned *site, const unsigned *halo, size_t ne,
+                                     const unsigned *root, const uint64_t *label,
+                                     uint64_t *pairs) {
+    size_t k = threadIdx.x + (size_t)blockIdx.x * blockDim.x;
+    if (k < ne) {
+        pairs[2 * k] = label[root[site[k]]];
+        pairs[2 * k + 1] = label[halo[k]];
+    }
+}
+
+/// root label l -> to[i] if l == from[i].  Several edges may share the root: a root
+/// already changed is not found in from, because the new labels are final
+__global__ void uf_map_roots_kernel(const unsigned *site, size_t ne, const unsigned *root,
+                                    uint64_t *label, const uint64_t *from, const uint64_t *to,
+                                    size_t nmap) {
+    size_t k = threadIdx.x + (size_t)blockIdx.x * blockDim.x;
+    if (k < ne) {
+        unsigned r = root[site[k]];
+        uint64_t l = label[r];
+        size_t lo = 0, hi = nmap;
+        while (lo < hi) {
+            size_t m = (lo + hi) / 2;
+            if (from[m] < l)
+                lo = m + 1;
+            else
+                hi = m;
+        }
+        if (lo < nmap && from[lo] == l)
+            label[r] = to[lo];
+    }
+}
+
+inline std::vector<uint64_t> edge_label_pairs(const boundary_edges &e, const unsigned *root,
+                                              const Field<uint64_t> &labels) {
+    std::vector<uint64_t> pairs(2 * e.n);
+    if (e.n > 0) {
+        auto stream = hila::compute_stream();
+        size_t blocks = (e.n + N_threads - 1) / N_threads;
+        uint64_t *d_pairs;
+        gpuMalloc(&d_pairs, 2 * e.n * sizeof(uint64_t));
+        uf_edge_pairs_kernel<<<blocks, N_threads, 0, stream>>>(e.site, e.halo, e.n, root,
+                                                               labels.field_buffer(), d_pairs);
+        check_device_error("cluster edge pairs");
+        gpuStreamSynchronize(stream);
+        gpuMemcpy(pairs.data(), d_pairs, 2 * e.n * sizeof(uint64_t), gpuMemcpyDeviceToHost);
+        gpuFree(d_pairs);
+    }
+    return pairs;
+}
+
+inline void map_root_labels(const boundary_edges &e, const unsigned *root,
+                            Field<uint64_t> &labels, const std::vector<uint64_t> &from,
+                            const std::vector<uint64_t> &to) {
+    size_t nmap = from.size();
+    if (e.n > 0 && nmap > 0) {
+        auto stream = hila::compute_stream();
+        size_t blocks = (e.n + N_threads - 1) / N_threads;
+        uint64_t *d_map;
+        gpuMalloc(&d_map, 2 * nmap * sizeof(uint64_t));
+        gpuMemcpy(d_map, from.data(), nmap * sizeof(uint64_t), gpuMemcpyHostToDevice);
+        gpuMemcpy(d_map + nmap, to.data(), nmap * sizeof(uint64_t), gpuMemcpyHostToDevice);
+        uf_map_roots_kernel<<<blocks, N_threads, 0, stream>>>(
+            e.site, e.n, root, labels.field_buffer(), d_map, d_map + nmap, nmap);
+        check_device_error("cluster map roots");
+        gpuStreamSynchronize(stream);
+        gpuFree(d_map);
+    }
+    labels.mark_changed(ALL);
+}
+
 inline void free_roots(unsigned *root) {
     gpuFree(root);
 }
@@ -1155,6 +1401,31 @@ inline void free_edges(boundary_edges &e) {
     delete[] e.halo;
     e.site = e.halo = nullptr;
     e.n = 0;
+}
+
+inline std::vector<uint64_t> edge_label_pairs(const boundary_edges &e, const unsigned *root,
+                                              const Field<uint64_t> &labels) {
+    std::vector<uint64_t> pairs(2 * e.n);
+    for (size_t k = 0; k < e.n; k++) {
+        pairs[2 * k] = labels.fs->get_element(root[e.site[k]]);
+        pairs[2 * k + 1] = labels.fs->get_element(e.halo[k]);
+    }
+    return pairs;
+}
+
+inline void map_root_labels(const boundary_edges &e, const unsigned *root,
+                            Field<uint64_t> &labels, const std::vector<uint64_t> &from,
+                            const std::vector<uint64_t> &to) {
+    if (from.size() > 0) {
+        for (size_t k = 0; k < e.n; k++) {
+            unsigned r = root[e.site[k]];
+            uint64_t l = labels.fs->get_element(r);
+            auto it = std::lower_bound(from.begin(), from.end(), l);
+            if (it != from.end() && *it == l)
+                labels.fs->set_element(to[it - from.begin()], r);
+        }
+    }
+    labels.mark_changed(ALL);
 }
 
 #else
