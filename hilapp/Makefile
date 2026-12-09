@@ -39,7 +39,7 @@
 
 
 # First, let's find out what distro we have
-DISTRO := $(shell cat /etc/*-release | grep -iE "^(ID=)" | cut -f2 -d"=")
+DISTRO := $(shell cat /etc/*-release 2>/dev/null | grep -iE "^(ID=)" | cut -f2 -d"=")
 
 $(info --------------------------------------------------------------)
 $(info We are on $(DISTRO) distribution)
@@ -223,10 +223,21 @@ endif
 # -Wl,--end-group
 # which makes correct order irrelevant.  However, this does not seem
 # to work on a mac.  The order below hopefully works
+# Apple's linker (ld64) does not accept --start-group/--end-group, but it
+# resolves symbols across all archives regardless of order, so the group
+# flags are only added on non-Darwin systems.
 
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  LINK_GROUP_START :=
+  LINK_GROUP_END :=
+else
+  LINK_GROUP_START := -Wl,--start-group
+  LINK_GROUP_END := -Wl,--end-group
+endif
 
 CLANG_LIBS := \
-	-Wl,--start-group \
+	$(LINK_GROUP_START) \
 	-lclangTooling \
 	-lclangASTMatchers \
 	-lclangFrontend \
@@ -260,7 +271,7 @@ ifeq ($(call compare,$(LLVM_VERSION),14),gt)
 endif
 
 # And close group
-CLANG_LIBS += -Wl,--end-group
+CLANG_LIBS += $(LINK_GROUP_END)
 
 # On arch-linux distro clang libraries are all packaged to single libclang-cpp.so
 # Arch-linux does not include static libs in the packages, for static build you 
