@@ -270,6 +270,21 @@ ifeq ($(call compare,$(LLVM_VERSION),14),gt)
 		-lclangAPINotes 
 endif
 
+# Libraries split off from the above in newer LLVM versions (e.g. clangOptions from
+# clangDriver in LLVM 22-23).  Added if they exist in the LLVM library directory; inside the
+# link group an unneeded static library costs nothing.
+LLVM_LIBDIR := $(shell $(LLVM_BIN_PATH)/llvm-config --libdir 2>/dev/null)
+OPTIONAL_CLANG_LIBS := \
+	clangOptions \
+	clangDependencyScanning \
+	clangAnalysisLifetimeSafety \
+	clangScalableStaticAnalysisCore \
+	clangScalableStaticAnalysisAnalyses \
+	clangScalableStaticAnalysisSourceTransformation \
+	clangUnifiedSymbolResolution
+CLANG_LIBS += $(foreach lib,$(OPTIONAL_CLANG_LIBS),\
+	$(if $(wildcard $(LLVM_LIBDIR)/lib$(lib).a $(LLVM_LIBDIR)/lib$(lib).so),-l$(lib)))
+
 # And close group
 CLANG_LIBS += $(LINK_GROUP_END)
 

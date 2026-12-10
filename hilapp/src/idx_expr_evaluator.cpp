@@ -431,6 +431,28 @@ static void lvalue_targets(const Expr *E, ASTContext &ASTctx, Escaped_vars &out,
 // which an integer variable stored there could be changed later. T itself may be a pointer or a
 // reference: then can something stored to what it points to hold one.
 static bool may_hold_int_alias(QualType T, ASTContext &ASTctx,
+                               std::set<const RecordDecl *> &visited);
+
+// Same for an object of the class RD. Takes the declaration rather than its type, because
+// ASTContext::getRecordType() was removed in LLVM 22 (getCanonicalTagType() replaces it)
+static bool record_may_hold_int_alias(const RecordDecl *RD, ASTContext &ASTctx,
+                                      std::set<const RecordDecl *> &visited) {
+    RD = RD->getDefinition();
+    if (RD == nullptr)
+        return true; // incomplete type, could be anything
+    if (!visited.insert(RD).second)
+        return false;
+    for (const FieldDecl *field : RD->fields())
+        if (may_hold_int_alias(field->getType(), ASTctx, visited))
+            return true;
+    if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
+        for (const CXXBaseSpecifier &base : CRD->bases())
+            if (may_hold_int_alias(base.getType(), ASTctx, visited))
+                return true;
+    return false;
+}
+
+static bool may_hold_int_alias(QualType T, ASTContext &ASTctx,
                                std::set<const RecordDecl *> &visited) {
     T = T.getCanonicalType();
     while (const clang::ArrayType *AT = ASTctx.getAsArrayType(T))
@@ -444,26 +466,19 @@ static bool may_hold_int_alias(QualType T, ASTContext &ASTctx,
             return true;
         return may_hold_int_alias(P, ASTctx, visited);
     }
-    if (const RecordDecl *RD = T->getAsRecordDecl()) {
-        RD = RD->getDefinition();
-        if (RD == nullptr)
-            return true; // incomplete type, could be anything
-        if (!visited.insert(RD).second)
-            return false;
-        for (const FieldDecl *field : RD->fields())
-            if (may_hold_int_alias(field->getType(), ASTctx, visited))
-                return true;
-        if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
-            for (const CXXBaseSpecifier &base : CRD->bases())
-                if (may_hold_int_alias(base.getType(), ASTctx, visited))
-                    return true;
-    }
+    if (const RecordDecl *RD = T->getAsRecordDecl())
+        return record_may_hold_int_alias(RD, ASTctx, visited);
     return false;
 }
 
 static bool may_hold_int_alias(QualType T, ASTContext &ASTctx) {
     std::set<const RecordDecl *> visited;
     return may_hold_int_alias(T, ASTctx, visited);
+}
+
+static bool may_hold_int_alias(const RecordDecl *RD, ASTContext &ASTctx) {
+    std::set<const RecordDecl *> visited;
+    return record_may_hold_int_alias(RD, ASTctx, visited);
 }
 
 struct Escape_finder {
@@ -507,7 +522,7 @@ struct Escape_finder {
         if (const auto *method = dyn_cast<CXXMethodDecl>(callee);
             method && !method->isStatic() && !method->isConst() &&
             !isa<CXXConstructorDecl>(method) &&
-            may_hold_int_alias(ASTctx.getRecordType(method->getParent()), ASTctx))
+            may_hold_int_alias(method->getParent(), ASTctx))
             return escape(C, "is passed by reference to a member function of an object that may "
                              "store it");
 
@@ -543,7 +558,7 @@ struct Escape_finder {
                 if (i < first_param_arg) {
                     // the object of a member operator, e.g. `h = x`: like a member call
                     if (!method->isConst() &&
-                        may_hold_int_alias(ASTctx.getRecordType(method->getParent()), ASTctx))
+                        may_hold_int_alias(method->getParent(), ASTctx))
                         escape(C, "is the object of a member operator call");
                     return;
                 }
