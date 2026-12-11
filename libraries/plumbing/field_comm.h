@@ -1800,7 +1800,7 @@ void Field<T, BC>::block_to_current_lattice() {
         return;
 
     // block to a new field on the current lattice and move it in place of this
-    Field<T> blocked;
+    Field<T, BC> blocked;
     blocked.block_from(*this);
     (*this).clear();
     (*this) = std::move(blocked);
