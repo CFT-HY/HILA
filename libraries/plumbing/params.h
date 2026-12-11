@@ -113,9 +113,6 @@
 #define WRITE_BUFFER_SIZE 2000000
 #endif
 
-// boundary conditions are "off" by default -- no need to do anything here
-// #ifndef SPECIAL_BOUNDARY_CONDITIONS
-
 ///////////////////////////////////////////////////////////////////////////
 // Special defines for GPU targets
 #if defined(CUDA) || defined(HIP)
@@ -197,7 +194,12 @@
 ///      }
 /// \endcode
 ///
-/// GPU_VECTOR_REDUCTION_THREAD_BLOCKS = 0 or undefined means that the thread block number is not
+/// The copies are used only if they take at most GPU_VECTOR_REDUCTION_MAX_MEMORY bytes (all
+/// ReductionVectors of the loop together), otherwise the loop uses atomic operations on a single
+/// copy.  This is decided at run time, separately for each loop.  ReductionVector products
+/// (`rv[i] *= ..`) always use atomic operations.
+///
+/// GPU_VECTOR_REDUCTION_THREAD_BLOCKS = 0 means that the thread block number is not
 /// restricted and only a single histogram is used with atomic operations (atomicAdd).  This
 /// can be slower, but the performance is GPU hardware/driver dependent.  In some
 /// cases GPU_VECTOR_REDUCTION_THREAD_BLOCKS = 0 turns out to be faster.
@@ -206,6 +208,14 @@
 
 #ifndef GPU_VECTOR_REDUCTION_THREAD_BLOCKS
 #define GPU_VECTOR_REDUCTION_THREAD_BLOCKS 32
+#endif
+
+/// GPU_VECTOR_REDUCTION_MAX_MEMORY: max. memory (bytes) of the per-thread ReductionVector copies,
+/// see GPU_VECTOR_REDUCTION_THREAD_BLOCKS.  Default 32 MB: on RTX 4080 atomics were faster already
+/// for 1000 elements (copies 66-262 MB), copies faster for 100 elements (26 MB)
+
+#ifndef GPU_VECTOR_REDUCTION_MAX_MEMORY
+#define GPU_VECTOR_REDUCTION_MAX_MEMORY (32UL * 1024 * 1024)
 #endif
 
 
@@ -248,19 +258,27 @@
 #define GPUFFT_MPI_SEND_WINDOW 1
 #endif
 
-/** @brief GPU_SYNCHRONIZE_TIMERS : if set and !=0 synchronize GPU on timer calls, in order to
- * obtain meaningful timer values
+/** @brief GPU_TIMERS : how hila::timer measures time on GPUs
  *
- * @details Because GPU kernel launch is asynchronous process, the timers by default may not measure
- * the actual time used in GPU kernel execution. Defining GPU_SYNCHRONIZE_TIMERS inserts GPU
- * synchronization calls to timers.  This is off by default, because this may slow down GPU code.
- * Turn on in order to measure more accurately the time spent in different parts of the code.
+ * @details GPU kernel launches are asynchronous, so the host clock alone does not show where the
+ * GPU spends its time.
+ *  - GPU_TIMERS=0 : host clock only.  Fine-grained timers are likely to be misleading.
+ *  - GPU_TIMERS=1 : (default) record GPU events at timer start() and stop(), and measure the GPU
+ *                   timeline between them.  Does not synchronize the GPU; the intervals are added
+ *                   to the timer when they complete.
+ *  - GPU_TIMERS=2 : synchronize the GPU at every start() and stop() (host clock).  Exact but
+ *                   slows down GPU code.
+ * The old option GPU_SYNCHRONIZE_TIMERS (!= 0) is equivalent to GPU_TIMERS=2.
  */
 
-#ifdef GPU_SYNCHRONIZE_TIMERS
-#if GPU_SYNCHRONIZE_TIMERS == 0
-#undef GPU_SYNCHRNONIZE_TIMERS
+#if defined(GPU_SYNCHRONIZE_TIMERS) && !defined(GPU_TIMERS)
+#if (GPU_SYNCHRONIZE_TIMERS + 0) != 0
+#define GPU_TIMERS 2
 #endif
+#endif
+
+#ifndef GPU_TIMERS
+#define GPU_TIMERS 1
 #endif
 
 
@@ -273,6 +291,13 @@
 
 #ifndef GPU_GLOBAL_ARG_MAX_SIZE
 #define GPU_GLOBAL_ARG_MAX_SIZE 2048
+#endif
+
+#else // not CUDA || HIP
+
+// GPU_OVERLAP_COMM has no effect on non-GPU targets
+#ifdef GPU_OVERLAP_COMM
+#undef GPU_OVERLAP_COMM
 #endif
 
 #endif // CUDA || HIP

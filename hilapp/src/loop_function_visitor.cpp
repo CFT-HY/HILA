@@ -224,30 +224,11 @@ class loopFunctionVisitor : public GeneralVisitor, public RecursiveASTVisitor<lo
                     got_lattice = false;
 
                 } else {
-
-                    if (!cmdline::allow_func_globals) {
-                        // llvm::errs() << "NAME IS " << vdecl->getNameAsString() << '\n';
-                        reportDiag(DiagnosticsEngine::Level::Error, e->getSourceRange().getBegin(),
-                                   "global or extern variable references in functions called "
-                                   "from site loops are not allowed."
-                                   "\nThis can be enabled in non-kernelized code with option "
-                                   "'-allow-func-globals'");
-                        return false;
-                    } else {
-                        if (e->isLValue()) {
-                            reportDiag(DiagnosticsEngine::Level::Error,
-                                       e->getSourceRange().getBegin(),
-                                       "modification of global or extern variables in "
-                                       "functions called from site loops is not allowed.");
-                            return false;
-                        }
-                        reportDiag(DiagnosticsEngine::Level::Warning,
-                                   e->getSourceRange().getBegin(),
-                                   "global or extern variable references in site loop "
-                                   "functions make "
-                                   "code non-portable to kernelized code (e.g. GPU code).");
-                        // just continue after this warning
-                    }
+                    // llvm::errs() << "NAME IS " << vdecl->getNameAsString() << '\n';
+                    reportDiag(DiagnosticsEngine::Level::Error, e->getSourceRange().getBegin(),
+                               "global or extern variable references in functions called "
+                               "from site loops are not allowed.");
+                    return false;
                 }
             }
 
@@ -744,6 +725,46 @@ bool GeneralVisitor::handle_loop_function_if_needed(call_info_struct &ci) {
     }
 
     return handle_decl;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////
+/// Function or constructor d called from a field function (field_function.cpp):
+/// make it a loop function, together with the functions called from it
+///////////////////////////////////////////////////////////////////////////////////////
+
+void TopLevelVisitor::visit_loop_function_decl(Decl *d) {
+
+    call_info_struct ci;
+
+    if (CXXConstructorDecl *cd = dyn_cast<CXXConstructorDecl>(d)) {
+        if (cd->isInheritingConstructor())
+            cd = cd->getInheritedConstructor().getConstructor();
+        ci.ctordecl = cd;
+        for (int i = 0; i < cd->getNumParams(); i++) {
+            argument_info ai;
+            ai.PV = cd->getParamDecl(i);
+            ci.arguments.push_back(ai);
+        }
+    } else if (FunctionDecl *fd = dyn_cast<FunctionDecl>(d)) {
+        ci.funcdecl = fd;
+        for (int i = 0; i < fd->getNumParams(); i++) {
+            argument_info ai;
+            ai.PV = fd->getParamDecl(i);
+            ci.arguments.push_back(ai);
+        }
+        if (isa<CXXMethodDecl>(fd))
+            ci.is_method = true;
+    } else {
+        return;
+    }
+
+    visited_decls.clear();
+    loopFunctionVisitor visitor(TheRewriter, Context);
+    if (!visitor.do_visit(ci)) {
+        // no body visible, mark the declaration only
+        handle_loop_function_if_needed(ci);
+    }
+    visited_decls.clear();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////

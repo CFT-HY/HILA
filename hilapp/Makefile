@@ -9,10 +9,14 @@
 #%    make install     - build and move hilapp to hilapp/bin
 #%    make static      - build a statically compiled hilapp.  This can
 #%                       be copied to systems without llvm/clang libraries
-#%                       (assuming architectures are binary compatible)
+#%                       (assuming architectures are binary compatible),
+#%                       together with directory hilapp/include
 #%    make clean       - clean up
 #%    make [..] LLVM_VERSION=N   - build using llvm version 
 #%                       (assumes llvm-config-N exists)
+#%
+#%    Building hilapp copies clang's builtin headers (stddef.h etc.)
+#%    to hilapp/include, where hilapp finds them.
 #%-----------------------------------------------------------------------------
 #
 # The Makefile variables may be customized, depending on where
@@ -35,7 +39,7 @@
 
 
 # First, let's find out what distro we have
-DISTRO := $(shell cat /etc/*-release | grep -iE "^(ID=)" | cut -f2 -d"=")
+DISTRO := $(shell cat /etc/*-release 2>/dev/null | grep -iE "^(ID=)" | cut -f2 -d"=")
 
 $(info --------------------------------------------------------------)
 $(info We are on $(DISTRO) distribution)
@@ -116,6 +120,33 @@ $(info --------------------------------------------------------------)
 # CXX := clang++
 CXX := $(LLVM_BIN_PATH)/clang++
 
+# hilapp needs the builtin headers (stddef.h, stdarg.h, limits.h, intrinsics ...) of the
+# clang version it is built with.  These are copied to hilapp/include, where hilapp
+# finds them relative to its own location (bin/hilapp or build/hilapp), so that
+# a statically linked hilapp can be moved to another machine.  The clang major version
+# is written to include/.clang_version.  The build-time location is compiled in as a
+# fallback.
+CLANG_RESOURCE_DIR := $(shell $(LLVM_BIN_PATH)/clang -print-resource-dir 2>/dev/null)
+CLANG_MAJOR_VERSION := $(shell $(LLVM_BIN_PATH)/llvm-config --version | cut -d. -f1)
+CLANG_HEADER_DIR := include
+
+ifneq ($(CLANG_RESOURCE_DIR),)
+RESOURCE_OPT := -DHILAPP_CLANG_RESOURCE_DIR=\"$(CLANG_RESOURCE_DIR)\"
+endif
+
+define copy_clang_headers
+	@if [ -f "$(CLANG_RESOURCE_DIR)/include/stddef.h" ]; then \
+	  rm -rf $(CLANG_HEADER_DIR) && \
+	  cp -RL $(CLANG_RESOURCE_DIR)/include $(CLANG_HEADER_DIR) && \
+	  echo $(CLANG_MAJOR_VERSION) > $(CLANG_HEADER_DIR)/.clang_version && \
+	  chmod -R g=u $(CLANG_HEADER_DIR) && \
+	  echo "Copied clang builtin headers $(CLANG_RESOURCE_DIR)/include to hilapp/$(CLANG_HEADER_DIR)" ; \
+	else \
+	  echo "WARNING: clang builtin headers not found ($(LLVM_BIN_PATH)/clang -print-resource-dir)," ; \
+	  echo "         hilapp/$(CLANG_HEADER_DIR) not created" ; \
+	fi
+endef
+
 # CXXFLAGS := -fno-rtti -std=c++17 -g
 CXXFLAGS := -fno-rtti -std=c++17 -O2
 
@@ -192,10 +223,21 @@ endif
 # -Wl,--end-group
 # which makes correct order irrelevant.  However, this does not seem
 # to work on a mac.  The order below hopefully works
+# Apple's linker (ld64) does not accept --start-group/--end-group, but it
+# resolves symbols across all archives regardless of order, so the group
+# flags are only added on non-Darwin systems.
 
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  LINK_GROUP_START :=
+  LINK_GROUP_END :=
+else
+  LINK_GROUP_START := -Wl,--start-group
+  LINK_GROUP_END := -Wl,--end-group
+endif
 
 CLANG_LIBS := \
-	-Wl,--start-group \
+	$(LINK_GROUP_START) \
 	-lclangTooling \
 	-lclangASTMatchers \
 	-lclangFrontend \
@@ -228,8 +270,23 @@ ifeq ($(call compare,$(LLVM_VERSION),14),gt)
 		-lclangAPINotes 
 endif
 
+# Libraries split off from the above in newer LLVM versions (e.g. clangOptions from
+# clangDriver in LLVM 22-23).  Added if they exist in the LLVM library directory; inside the
+# link group an unneeded static library costs nothing.
+LLVM_LIBDIR := $(shell $(LLVM_BIN_PATH)/llvm-config --libdir 2>/dev/null)
+OPTIONAL_CLANG_LIBS := \
+	clangOptions \
+	clangDependencyScanning \
+	clangAnalysisLifetimeSafety \
+	clangScalableStaticAnalysisCore \
+	clangScalableStaticAnalysisAnalyses \
+	clangScalableStaticAnalysisSourceTransformation \
+	clangUnifiedSymbolResolution
+CLANG_LIBS += $(foreach lib,$(OPTIONAL_CLANG_LIBS),\
+	$(if $(wildcard $(LLVM_LIBDIR)/lib$(lib).a $(LLVM_LIBDIR)/lib$(lib).so),-l$(lib)))
+
 # And close group
-CLANG_LIBS += -Wl,--end-group
+CLANG_LIBS += $(LINK_GROUP_END)
 
 # On arch-linux distro clang libraries are all packaged to single libclang-cpp.so
 # Arch-linux does not include static libs in the packages, for static build you 
@@ -253,6 +310,7 @@ HEADERS = \
   $(SRCDIR)/srcbuf.h \
   $(SRCDIR)/stringops.h \
   $(SRCDIR)/optionsparser.h \
+  $(SRCDIR)/idx_expr_evaluator.h \
   ../libraries/hila_signatures.h
 
 
@@ -269,6 +327,7 @@ OBJECTS = \
   $(BUILDDIR)/toplevelvisitor.o \
   $(BUILDDIR)/loop_function.o \
   $(BUILDDIR)/loop_function_visitor.o \
+  $(BUILDDIR)/field_function.o \
   $(BUILDDIR)/function_prototype.o \
   $(BUILDDIR)/vectorization_info.o \
   $(BUILDDIR)/depends_on_site_visitor.o \
@@ -280,6 +339,7 @@ OBJECTS = \
   $(BUILDDIR)/addrof_and_ref_visitor.o \
   $(BUILDDIR)/optionsparser.o \
   $(BUILDDIR)/sourceloc_utils.o \
+  $(BUILDDIR)/idx_expr_evaluator.o \
   $(BUILDDIR)/write_output.o
 
 
@@ -292,10 +352,13 @@ $(BUILDDIR)/%.o : $(SRCDIR)/%.cpp ${HEADERS} Makefile
 $(BUILDDIR)/hilapp: ${OBJECTS} ${STATIC_INCLUDE}
 	$(CXX) $(STATIC) $(CXXFLAGS) $(LLVM_CXXFLAGS) $(OBJECTS) \
 	$(CLANG_LIBS) $(LLVM_LDFLAGS) -o $@
+	$(copy_clang_headers)
 
 install: $(BUILDDIR)/hilapp
 	@mkdir -p $(BINDIR)
 	mv $(BUILDDIR)/hilapp $(BINDIR)
+	chmod g=u $(BINDIR)/hilapp
+	$(copy_clang_headers)
 
 # Insert git sha value to the code
 GIT_SHA := $(shell git rev-parse --short=8 HEAD)
@@ -311,12 +374,12 @@ $(GIT_SHA_FILE):
 	-rm -f build/.git_sha_number_*
 	touch $(GIT_SHA_FILE)
 
+endif
+
 # make separate rule for stringops
 $(BUILDDIR)/stringops.o : $(SRCDIR)/stringops.cpp $(HEADERS) Makefile $(GIT_SHA_FILE)
 	@mkdir -p $(BUILDDIR)
-	$(CXX) -c $(CXXFLAGS) $(STATIC) $(LLVM_CXXFLAGS) $(CLANG_INCLUDES) $(SHA_OPT) $< -o $@
-
-endif
+	$(CXX) -c $(CXXFLAGS) $(STATIC) $(LLVM_CXXFLAGS) $(CLANG_INCLUDES) $(SHA_OPT) $(RESOURCE_OPT) $< -o $@
 
 
 help:

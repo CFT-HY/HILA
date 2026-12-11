@@ -103,6 +103,147 @@ Assignment and manipulation of variables defined outside of onsites loops are il
     }
 ~~~
 
+## Loop local indices and directions {#loop_local_index_guide}
+
+An array of fields (a C array, `std::array` or e.g. GaugeField) can be indexed with a variable
+defined inside the site loop, and the neighbour direction can be a loop variable too:
+
+~~~cpp
+    Field<double> F[NDIM], s;
+    onsites(ALL) {
+        double p = 0;
+        foralldir(mu) foralldir(nu) if (mu < nu) {
+            p += F[mu][X] * F[nu][X + mu] - F[nu][X] * F[mu][X + nu];
+        }
+        for (Direction d : {e_x, e_y})       // a braced list of constants works too
+            p += F[d][X - d];
+        s[X] = p;
+    }
+~~~
+
+The neighbour values have to be communicated before the loop. _hilapp_ evaluates the loop body
+at compile time to find the values the index (`mu` in `F[mu]`) and the directions can have,
+and only the combinations that occur are communicated. Above (with NDIM = 3) `F[e_x]` is
+gathered from `e_y` and `e_z` for the first loop and from `-e_x` for the second, but not from
+`e_x`.
+
+The evaluation follows integer, enum and bool variables through assignments, `if`, `switch`,
+`?:`, `&&`, `||`, loops with constant bounds (e.g. `foralldir`), range based `for` over a braced
+list of constants, and calls to `constexpr` functions. Variables that the field indices do not
+depend on are ignored, so e.g. a loop with a bound known only at run time is fine if the
+indices do not depend on it. Variables defined outside the loop have unknown values (except
+constants, and see below), as do values read from fields, arrays or non-constexpr functions. A condition with an unknown value is
+taken to be both true and false: the values found may include ones which never occur, and
+then more is communicated than needed.
+
+If the values of an index cannot be determined (e.g. `F[dirs[i]]` with an array `dirs`, or an
+index computed from a value known only at run time), _hilapp_ gives an error. If the values of
+a direction cannot be determined, it gives a warning and all directions are communicated. The
+option `-idx-eval-diags` of _hilapp_ prints internal diagnostics of the evaluation. If the
+values found for an index are outside the bounds of an array, there is an error (array size
+known) or a warning.
+
+Limitations:
+
+- The field has to be of the form `base[index]` with an integer or enum index, and only the
+  index can depend on loop local variables.
+- Fields selected with a loop local index cannot be written to, and cannot be read with an
+  offset (`F[mu][X + e_x + e_y]`); the index cannot have side effects. To write, use a loop
+  outside the site loop: `foralldir(mu) onsites(ALL) E[mu][X] = ...`.
+- An array of fields used with a loop local index cannot also be written to in the same loop,
+  e.g. `F[e_x][X] = F[mu][X]`.
+- Only for the plain CPU and GPU targets, not for vectorized (AVX) targets.
+
+Compile with `-DHILA_CHECK_LOOP_LOCAL_INDEX` to check at run time that each index has one of
+the values found (a failed check means a bug in _hilapp_; the check is off by default since it
+slows down GPU kernels).
+
+### Communication conditional on variables defined outside the loop
+
+Local variables defined outside the loop are evaluated separately for each of their values, if
+they are of type Direction, bool or an enum with values 0, 1, ..., n-1 (at most 16). Then the
+communications needed only for some of the values are done only for those:
+
+~~~cpp
+    foralldir(d1) onsites(ALL) {
+        foralldir(d2) if (d2 != d1) s[d1][X] += F[d2][X + d1];   // F[d1] is not gathered from d1
+        if (d1 != e_x) t[X] += f[X + e_x];                       // f gathered only if d1 != e_x
+    }
+~~~
+
+At most 63 combinations of values are used: variables which do not fit are treated as unknown.
+Not for vectorized (AVX) targets.
+
+## Field functions {#field_functions_guide}
+
+Normally `f[X]` and `f[X + dir]` can be written only directly inside onsites loops.  A *field
+function* is a function which reads fields at `X` and its neighbours, and which can be called
+from onsites loops.  A function is a field function if it has a parameter of type
+X_index_type:
+
+~~~cpp
+// derivative of f to direction d
+double gradient(const Field<double> &f, const X_index_type &X, Direction d) {
+    return 0.5 * (f[X + d] - f[X - d]);
+}
+
+// templates are fine
+template <typename T>
+T laplacian(const Field<T> &f, const X_index_type &X) {
+    T r = -2 * NDIM * f[X];
+    foralldir(d) r += f[X + d] + f[X - d];
+    return r;
+}
+
+...
+onsites(ALL) {
+    g[X] = gradient(f, X, e_y) + laplacian(h, X);
+    double s = 0;
+    foralldir(d) s += gradient(f, X, d);
+}
+~~~
+
+Inside a field function:
+
+- Fields given as parameters can be read with `f[X]`, `f[X + dir]` and `f[X + offset]`, where
+  `X` is the X_index_type parameter.
+- `X.coordinates()`, `X.coordinate(dir)`, `X.parity()` and `X.x()` etc. can be used as in onsites loops.
+- Other functions can be called, and hila::global variables used.  On GPUs the functions
+  called are compiled for the device automatically.
+
+At the call the `X` argument must be `X`, and the Field arguments must be field variables (e.g.
+`f`, `U[d]`) which do not depend on variables defined inside the loop.
+
+_hilapp_ rewrites the function in one of two forms:
+
+- **Values passed:** if the directions and offsets of all field accesses are constants or
+  parameters of the function, as in `gradient()` above, the function gets the field values as
+  parameters.  The call `gradient(f, X, e_y)` works as if it were
+  `gradient(f[X + e_y], f[X - e_y], X, e_y)`: only the directions used are communicated, the
+  values are fetched as for field accesses in the loop, and the same neighbour used both in
+  the loop and in the function is fetched only once.  Offsets `f[X + offset]` are handled as in
+  the loop (see [Shift and reflect operators](#shift_and_reflect)): `f[X + 2*d]` is read from the
+  deep halo if the code is compiled with `HALO_DEPTH=2` or more, otherwise the field is shifted
+  before the loop.
+- **Fields accessed:** if a direction is computed inside the function, as with `foralldir(d)`
+  in `laplacian()`, the function reads the fields itself.  Then all neighbour directions of
+  the fields are communicated before the loop, and offsets cannot be used.
+
+The value form is generally more efficient: prefer passing the directions as parameters.
+
+Limitations:
+
+- Field parameters must be `const Field<T> &`, field functions cannot write to fields.
+- The Field and X parameters can be used only as `f[...]` and `X.method()`: e.g. `f.sum()` or
+  passing `f` to another function is not possible.
+- Field functions cannot call other field functions.
+- The function must be a non-member function, and its definition must be in the same
+  compilation unit (e.g. in a header, or in the same source file).
+- On vectorized (AVX) targets onsites loops calling field functions are not vectorized.
+- A non-constant default argument cannot be used as a direction.
+
+See `applications/test_field_functions` for examples.
+
 ## Loop external field access
 
 There are a few ways of accessing Field elements which exclusively are to be used outside of onsites loops.
@@ -132,6 +273,8 @@ For getting a sub volume there are the following methods:
 
 - `Field::get_slice`
 - `Field::get_subvolume` 
+
+For sums over one or more directions see [Projections](#field_projection_guide).
 
 
 
@@ -362,8 +505,12 @@ The type implements the methods (for clarity, using placeholder variable name a)
 - Option setting, called before reduction loop:
     + `a.allreduce(bool on = true)`: set allreduce on/off (default: on)
     + `a.delayed(bool on = true)`: set delayed on/off (default: off)
+    + `a.node_local(bool on = true)`: set node-local reduction on/off (default: off).
+      With node-local reduction there is no MPI communication: on each MPI rank the
+      result contains only the contributions of the rank's own sites, and the initial
+      value is kept on every rank. The size of the vector may differ between ranks.
 
-- Boolean query methods `a.is_allreduce()`, `a.is_delayed()`.
+- Boolean query methods `a.is_allreduce()`, `a.is_delayed()`, `a.is_node_local()`.
 - `a[i]` where i is int : access the element number i.
 - `a.reduce()` : in delayed reduction completes the reduction.  This must be called before the the result is used.
 - Assignment `a = <value>` : fills in a with the value
@@ -401,7 +548,132 @@ N fields G[N], where we know the field values are between 0 and fmax:
 > NOTE: ReductionVector indexing has no protection. Using index past the 
 > ends of the array will cause trouble!
 
-# Shift and reflect operators
+On GPUs a ReductionVector loop by default gives each thread its own copy of the vector
+(`GPU_VECTOR_REDUCTION_THREAD_BLOCKS` thread blocks of `N_threads` threads), and sums the
+copies after the loop.  This is fast for short vectors (histograms).  If the copies would take
+more than `GPU_VECTOR_REDUCTION_MAX_MEMORY` bytes (default 32 MB, all ReductionVectors of the
+loop together), the loop uses atomic additions to a single copy instead; this is decided at run
+time.  `GPU_VECTOR_REDUCTION_THREAD_BLOCKS=0` uses always atomic operations.  Products
+(`rv[i] *= ..`) use always atomic operations.  See params.h.
+
+## Projections {#field_projection_guide}
+
+A projection sums the field over one or more directions, giving an array over
+the remaining ("kept") directions:
+~~~cpp
+    Field<double> f;
+    ...
+    // 4 dimensions: sum over z and t, result has lattice.size(e_x)*lattice.size(e_y) elements
+    std::vector<double> p = f.get_projection({e_z, e_t});
+    if (hila::myrank() == 0) {
+        // element (x,y) is p[x + y*lattice.size(e_x)]
+    }
+
+    // write the projection: one element per line, x running fastest
+    f.write_projection("proj_zt.dat", {e_z, e_t});
+    f.write_projection_binary("proj_zt.bin", {e_z, e_t});
+~~~
+
+The methods are
+- `std::vector<T> f.get_projection(dirs, bool broadcast = false)`
+- `std::vector<T> f.get_projection(dirs, cmin, cmax, bool broadcast = false)`
+- `f.write_projection(output, dirs, int precision = 6)`
+- `f.write_projection(output, dirs, cmin, cmax, int precision = 6)`
+- `f.write_projection_binary(output, dirs, bool to_float = false)`
+- `f.write_projection_binary(output, dirs, cmin, cmax, bool to_float = false)`
+
+Here
+- `dirs` is a `std::vector<Direction>` of the projected directions, e.g. `{e_z}` or `{e_y, e_t}`.
+  If all directions are projected, the result is the sum of the field (one element).
+- `cmin`, `cmax` (CoordinateVector, optional) give the corners of a subvolume: the sum runs over
+  `cmin[d] <= c[d] <= cmax[d]` in the projected directions, and the result covers the same range in the
+  kept directions.
+- The result is ordered as in `get_subvolume()`: the lowest kept direction runs fastest.
+  Only rank 0 gets the result of `get_projection()`, unless `broadcast` is true.
+- `output` is a file name (std::string) or an open std::ofstream. The format is the same as
+  in `write_subvolume()` and `write_subvolume_binary()`; `to_float = true` converts double
+  values to float.
+
+The projection does not need a full copy of the result on every rank, unlike
+a `ReductionVector` over the kept coordinates. Each MPI rank sums only its own sites
+into an array covering its own range of the kept coordinates (on GPUs with a kernel
+which needs no memory beyond the array and gives the same result in every run), and the
+ranks sharing the same range of the
+kept coordinates add up their sums with `MPI_Reduce`. Rank 0 collects the
+result in slabs along the highest kept direction; the writers write each slab
+directly, so rank 0 holds only one slab at a time.  `get_projection()` returns the
+whole result on rank 0.
+
+# Boundary conditions {#boundary_conditions_guide}
+
+The boundary condition (b.c.) of a Field is a part of its type, given by the second
+template argument: `Field<T, BC>`.  If it is omitted, `Field<T>` has the default b.c. of the
+element type `T`, which is periodic unless `T` says otherwise:
+~~~cpp
+    Field<double> a;                                     // periodic
+    Field<double, hila::antiperiodic<e_t>> b;            // antiperiodic in t
+    Field<Complex<double>, hila::antiperiodic<e_x, e_y>> c;
+
+    template <typename T>
+    using APField = Field<T, hila::antiperiodic<e_t>>;   // alias for convenience
+~~~
+
+The default b.c. of an element type is set either in the type itself, or by specializing the
+trait `hila::default_boundary_condition` (for types which cannot be modified).  The
+specialization must come before the first use of `Field<T>`:
+~~~cpp
+    struct my_fermion {
+        ...
+        using default_boundary_condition = hila::antiperiodic<e_t>;
+    };
+
+    template <>
+    struct hila::default_boundary_condition<Wilson_vector<3, double>> {
+        using type = hila::antiperiodic<e_t>;
+    };
+
+    Field<my_fermion> psi;      // antiperiodic in t, also all temporaries Field<my_fermion>
+~~~
+
+Because the b.c. is a part of the type, it is carried automatically in copies, return values
+and temporaries.  The rules are:
+- Neighbour access `f[X + d]` uses the b.c. of `f`.  In a loop each Field is read with its
+  own b.c., e.g. in `chi[X] = U[d][X] * psi[X + d]`.
+- Copy and move construction keep the b.c.  Construction from a Field with a different b.c.
+  must be explicit, `Field<double> p(ap_field);`, and copies only the values.
+- Assignment `a = b` and `a += b` etc. between different b.c.s copy only the values: `a` keeps
+  its own b.c.
+- Results of Field arithmetic (`a + b`, `a * b`, ...): if the b.c.s are equal, the result has
+  the same b.c.; if one of them is periodic, the result has the other b.c.  Two different
+  non-periodic b.c.s are a compile error.  Functions of one Field (`exp(f)`, `f.conj()`,
+  `f.real()`, ...) keep the b.c.
+- Generic functions written for `Field<T>` accept Fields with the default b.c. of `T`.
+  To accept any b.c., write them as `template <typename T, typename BC> ... Field<T, BC>`.
+- FFT is possible only for periodic Fields (compile-time check).
+
+Available b.c. types (see `boundary_condition.h`):
+- `hila::periodic`
+- `hila::antiperiodic<dirs...>`, e.g. `hila::antiperiodic<e_t>`: antiperiodic in the listed
+  directions, periodic in others
+
+A b.c. type is an empty struct with static members `is_periodic`, `antiperiodic_mask` (bit
+`dim` set if antiperiodic to dimension `dim`), `kind(Direction)` (returns
+`hila::bc::PERIODIC` or `hila::bc::ANTIPERIODIC` for the direction) and `name()`.  Query the
+b.c. of a Field with `Field<T, BC>::get_boundary_condition(dir)` or
+`Field<T, BC>::boundary_condition_type`.
+
+The b.c. is applied when a neighbour value is read: in a site loop `f[X + d]` (also
+`f[X + k*d]` and general offsets) is negated if the step from `X` crosses an antiperiodic
+lattice boundary.  The field storage, halos and communications are the same for all b.c.s,
+thus non-periodic b.c. need no compile options or extra memory, and periodic Fields have no
+overhead.  The test uses a 1-byte-per-site edge mask of the lattice, created when the first
+non-periodic Field is.  Non-periodic b.c. is not implemented in vectorized (AVX) builds for
+vectorizable element types (compile-time error).
+
+The earlier run-time methods `set_boundary_condition()` and `copy_boundary_condition()` are
+removed.
+
+# Shift and reflect operators {#shift_and_reflect}
 
 Field::shift operations allow shifting all elements by a certain displacement vector v. Even and Odd elements cannot be shifted with Field::shift method
 ~~~cpp

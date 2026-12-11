@@ -33,53 +33,54 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
     // deep halo gathers (X + k*dir) are completed before the loop
     generate_deep_gathers(code);
 
+    // A field with a loop local index, e.g. U[mu], has a Field variable for each field it can be,
+    // see field_info::outside_loop_names(). Gathers are done for each of them.
     for (field_info &l : field_info_list) {
-        // If neighbour references exist, communicate them
-        if (!l.is_loop_local_dir) {
-            // "normal" dir references only here
-            for (dir_ptr &d : l.dir_list)
-                if (d.count > 0) {
+        for (const std::string &name : l.outside_loop_names()) {
+            // If neighbour references exist, communicate them
+            if (const auto dirs = gather_directions(l, name)) {
+                // the directions to gather, see gather_directions()
+                for (const auto &[dir, guard] : *dirs) {
                     if (!generate_wait_loops) {
-                        code << l.new_name << ".gather(" << d.direxpr_s << ", "
-                             << loop_info.parity_str << ");\n";
+                        code << guard << name << ".gather(" << dir << ", " << loop_info.parity_str << ");\n";
                     } else {
                         if (first)
                             code << "dir_mask_t  _dir_mask_ = 0;\n";
                         first = false;
 
-                        code << "_dir_mask_ |= " << l.new_name << ".start_gather(" << d.direxpr_s
-                             << ", " << loop_info.parity_str << ");\n";
+                        code << guard << "_dir_mask_ |= " << name << ".start_gather(" << dir << ", "
+                             << loop_info.parity_str << ");\n";
                     }
                 }
-        } else {
-            // now loop local dirs - gather all neighbours!
-            // TODO: restrict dirs
-            if (!generate_wait_loops) {
-                code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                        "++HILA_dir_) {\n"
-                     << l.new_name << ".start_gather(HILA_dir_," << loop_info.parity_str
-                     << ");\n}\n";
             } else {
-                if (first)
-                    code << "dir_mask_t  _dir_mask_ = 0;\n";
-                first = false;
-                code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                        "++HILA_dir_) {\n"
-                     << "_dir_mask_ |= " << l.new_name << ".start_gather(HILA_dir_,"
-                     << loop_info.parity_str << ");\n}\n";
+                // loop local direction whose values are not known: gather all directions
+                if (!generate_wait_loops) {
+                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                            "++HILA_dir_) {\n"
+                         << name << ".start_gather(HILA_dir_," << loop_info.parity_str << ");\n}\n";
+                } else {
+                    if (first)
+                        code << "dir_mask_t  _dir_mask_ = 0;\n";
+                    first = false;
+                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                            "++HILA_dir_) {\n"
+                         << "_dir_mask_ |= " << name << ".start_gather(HILA_dir_,"
+                         << loop_info.parity_str << ");\n}\n";
+                }
             }
         }
     }
 
-    // write wait gathers here also
+    // write wait gathers here also, for the fields whose all directions are gathered (the known
+    // directions were gathered with blocking gather() above)
     if (!generate_wait_loops)
         for (field_info &l : field_info_list)
-            if (l.is_loop_local_dir) {
-                code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                        "++HILA_dir_) {\n"
-                     << l.new_name << ".wait_gather(HILA_dir_," << loop_info.parity_str
-                     << ");\n}\n";
-            }
+            for (const std::string &name : l.outside_loop_names())
+                if (!gather_directions(l, name)) {
+                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                            "++HILA_dir_) {\n"
+                         << name << ".wait_gather(HILA_dir_," << loop_info.parity_str << ");\n}\n";
+                }
 
     if (first)
         generate_wait_loops = false; // no communication needed in the 1st place
@@ -88,6 +89,8 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
     bool evenfirst = is_macro_defined("EVEN_SITES_FIRST");
 
     code << "const lattice_struct & hila_loop_lattice = lattice.ref();\n";
+    // b.c. edge mask for non-periodic fields, see bc_nb_value()
+    code << "const dir_mask_t * RESTRICT HILA_bc_edge_ = hila_loop_lattice.bc_edge_;\n";
 
     // Lexicographic layout: the loop goes through x-rows of the node.  Within a row all
     // neighbour indices are affine in x (nb0[d] + x, or i +- 1 for x), only the row ends need
@@ -103,7 +106,8 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
         code << "const int _hila_loop_end   = hila_loop_lattice.loop_end(" << paritystr << ");\n";
 
         if (rows_loop) {
-            code << "const hila::site_layout_struct & HILA_lay_ = hila_loop_lattice.mynode.layout;\n";
+            code << "const hila::site_layout_struct & HILA_lay_ = "
+                    "hila_loop_lattice.mynode.layout;\n";
             code << "const int HILA_nx_ = HILA_lay_.size[0];\n";
             code << "const int HILA_rows_ = HILA_lay_.volume / HILA_nx_;\n";
         }
@@ -244,19 +248,14 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
     };
 
     // expression for the index of the neighbour of fieldname to direction dirname
-    bool special_bc = is_macro_defined("SPECIAL_BOUNDARY_CONDITIONS");
     auto nb_index = [&](const std::string &fieldname, const std::string &dirname) -> std::string {
         if (rows_loop) {
-            // field neighbour arrays exist only for special boundary conditions
-            if (special_bc)
-                return "hila_loop_lattice.neighbour_index(" + fieldname + ".fs->neighbours[" +
-                       dirname + "], HILA_nb_[" + dirname + "], " + looping_var + ")";
-            else
-                return "HILA_nb_[" + dirname + "]";
+            // b.c. are applied to the values, all fields use the lattice neighbours
+            return "HILA_nb_[" + dirname + "]";
         }
         if (layout_on_the_fly)
-            return "hila_loop_lattice.neighbour_index(" + fieldname + ".fs->neighbours[" +
-                   dirname + "], HILA_site_, " + looping_var + ", " + dirname + ")";
+            return "hila_loop_lattice.neighbour_index(" + fieldname + ".fs->neighbours[" + dirname +
+                   "], HILA_site_, " + looping_var + ", " + dirname + ")";
         else
             return fieldname + ".fs->neighbours[" + dirname + "][" + looping_var + "]";
     };
@@ -315,6 +314,65 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
     // Create temporary field element variables
     for (field_info &l : field_info_list) {
 
+        if (l.is_loop_local_ref && l.ref_idx_set.empty()) {
+            // the index has no possible values, the references are never executed 
+            for (field_ref *ref : l.ref_list)
+                loopBuf.replace(ref->fullExpr, l.element_type + "()");
+            continue;
+        }
+
+        if (l.is_loop_local_ref) {
+            // The field depends on a loop local variable, e.g. U[mu]: there are no temporaries,
+            // the field expression of each reference is used in the loop body directly. Not
+            // written to.
+            auto field_of = [&](const field_ref *ref) {
+                return "(" + loopBuf.get(ref->nameExpr->getSourceRange()) + ")";
+            };
+
+            // the references read into arrays at the start of the loop body, see
+            // preload_loop_local_refs(). Faster if the loops over the index are unrolled
+            std::set<const field_ref *> preloaded;
+#ifdef FETCH_FIELD_REFS_LOOP_LOCAL
+            preloaded = preload_loop_local_refs(
+                l, code, loopBuf, looping_var,
+                [](const std::string &name, const std::string &index) {
+                    return name + ".get_value_at(" + index + ")";
+                },
+                nb_index, need_site);
+#endif
+
+            for (dir_ptr &d : l.dir_list) {
+                std::string dirname;
+                if (d.deep_k == 0) {
+                    if (d.is_constant_direction)
+                        dirname = d.direxpr_s; // orig. string
+                    else
+                        dirname = mapped_dir_name(loopBuf, d);
+                }
+                for (field_ref *ref : d.ref_list) {
+                    if (preloaded.count(ref) > 0)
+                        continue;
+                    const std::string field = field_of(ref);
+                    std::string val;
+                    if (d.deep_k > 0)
+                        val = bc_nb_value(l, field + ".get_value_at(" + deep_index(d) + ")",
+                                          deep_dir_string(d, loopBuf, true), d.deep_k,
+                                          need_site);
+                    else
+                        val = bc_nb_value(l,
+                                          field + ".get_value_at(" + nb_index(field, dirname) +
+                                              ")",
+                                          dirname, 1, need_site);
+                    loopBuf.replace(ref->fullExpr, val);
+                }
+            }
+            for (field_ref *ref : l.ref_list)
+                if (!ref->is_direction && preloaded.count(ref) == 0)
+                    loopBuf.replace(ref->fullExpr,
+                                    field_of(ref) + ".get_value_at(" + looping_var + ")");
+            continue;
+        }
+
         // First check for Direction references. If any found, create list of temp
         // variables
         if (l.is_read_nb) {
@@ -323,9 +381,13 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
                 for (dir_ptr &d : l.dir_list) {
                     if (d.deep_k > 0) {
                         code << "const " << l.element_type << " " << d.name_with_dir << " = "
-                             << l.new_name << ".get_value_at(" << deep_index(d) << ");\n";
+                             << bc_nb_value(l,
+                                            l.new_name + ".get_value_at(" + deep_index(d) + ")",
+                                            deep_dir_string(d, loopBuf, true), d.deep_k,
+                                            need_site)
+                             << ";\n";
                         for (field_ref *ref : d.ref_list)
-                            loopBuf.replace(ref->fullExpr, d.name_with_dir);
+                            replace_field_ref(loopBuf, ref, d.name_with_dir);
                         continue;
                     }
 
@@ -333,27 +395,25 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
                     if (d.is_constant_direction)
                         dirname = d.direxpr_s; // orig. string
                     else
-                        dirname = remove_X(
-                            loopBuf.get(d.parityExpr->getSourceRange())); // mapped name was
-                                                                          // get_stmt_str(d.e);
+                        dirname = mapped_dir_name(loopBuf, d);
 
                     // generate access stmt
-                    code << "const " << l.element_type << " " << d.name_with_dir << " = "
-                         << l.new_name;
-
+                    std::string val;
                     if (target.vectorize /* && l.vecinfo.is_vectorizable */) {
                         // now l is vectorizable, but accessed sequentially -- this inly
                         // happens in vectorized targets
-                        code << ".get_value_at_nb_site(" << dirname << ", " << looping_var
-                             << ");\n";
+                        val = l.new_name + ".get_value_at_nb_site(" + dirname + ", " +
+                              looping_var + ")";
                     } else {
                         // std neighbour accessor for scalars
-                        code << ".get_value_at(" << nb_index(l.new_name, dirname) << ");\n";
+                        val = l.new_name + ".get_value_at(" + nb_index(l.new_name, dirname) + ")";
                     }
+                    code << "const " << l.element_type << " " << d.name_with_dir << " = "
+                         << bc_nb_value(l, val, dirname, 1, need_site) << ";\n";
 
                     // and replace references in loop body
                     for (field_ref *ref : d.ref_list) {
-                        loopBuf.replace(ref->fullExpr, d.name_with_dir);
+                        replace_field_ref(loopBuf, ref, d.name_with_dir);
                     }
                 }
 
@@ -363,8 +423,11 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
                 for (dir_ptr &d : l.dir_list) {
                     if (d.deep_k > 0) {
                         for (field_ref *ref : d.ref_list)
-                            loopBuf.replace(ref->fullExpr,
-                                            l.new_name + ".get_value_at(" + deep_index(d) + ")");
+                            replace_field_ref(
+                                loopBuf, ref,
+                                bc_nb_value(l, l.new_name + ".get_value_at(" + deep_index(d) + ")",
+                                            deep_dir_string(d, loopBuf, true), d.deep_k,
+                                            need_site));
                         continue;
                     }
 
@@ -372,27 +435,30 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
                     if (d.is_constant_direction)
                         dirname = d.direxpr_s; // orig. string
                     else
-                        dirname = remove_X(
-                            loopBuf.get(d.parityExpr->getSourceRange())); // mapped name was
+                        dirname = mapped_dir_name(loopBuf, d);
 
                     for (field_ref *ref : d.ref_list) {
+                        std::string val;
                         if (target.vectorize /* && l.vecinfo.is_vectorizable */) {
-                            loopBuf.replace(ref->fullExpr, l.new_name + ".get_value_at_nb_site(" +
-                                                               dirname + ", " + looping_var + ")");
+                            val = l.new_name + ".get_value_at_nb_site(" + dirname + ", " +
+                                  looping_var + ")";
                         } else {
-                            loopBuf.replace(ref->fullExpr, l.new_name + ".get_value_at(" +
-                                                               nb_index(l.new_name, dirname) +
-                                                               ")");
+                            val = l.new_name + ".get_value_at(" + nb_index(l.new_name, dirname) + ")";
                         }
+                        replace_field_ref(loopBuf, ref,
+                                          bc_nb_value(l, val, dirname, 1, need_site));
                     }
                 }
             }
         }
 
 
+        // field written directly at assignments?
+        bool direct_write = field_direct_write(l);
+
         // and then get (possible) local refs
         // TODO:
-        if (l.is_read_atX || (l.is_written && loop_info.has_conditional)) {
+        if (l.is_read_atX || (l.is_written && loop_info.has_conditional && !direct_write)) {
             // now reading var without nb. reference
             // const here may cause problems in loop functions!
             // if (!l.is_written) {
@@ -410,15 +476,27 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
         } else if (l.is_written) {
             code << l.element_type << " " << l.loop_ref_name << ";\n";
             code << "// Initial value of variable " << l.loop_ref_name << " not needed\n";
+            if (direct_write)
+                code << "// Variable " << l.loop_ref_name << " written to field at assignments\n";
         }
 
         // and finally replace references in body
         for (field_ref *ref : l.ref_list)
             if (!ref->is_direction) {
-                loopBuf.replace(ref->fullExpr, l.loop_ref_name);
+                replace_field_ref(loopBuf, ref, l.loop_ref_name);
+                if (direct_write) {
+                    loopBuf.insert_after(
+                        getSourceLocationAtEndOfRange(ref->assignExpr->getSourceRange()),
+                        ", " + l.new_name + ".set_value_at(" + l.loop_ref_name + ", " +
+                            looping_var + ")",
+                        false);
+                }
             }
 
     } // end of field handling
+
+    // Field and X arguments of field function calls
+    replace_field_function_args(loopBuf);
 
     // // Replace field references in loop body
     // for ( field_ref & le : field_ref_list ) {
@@ -443,7 +521,7 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
 
     // Add calls to setters
     for (field_info &l : field_info_list)
-        if (l.is_written) {
+        if (l.is_written && !field_direct_write(l)) {
             code << l.new_name << ".set_value_at(" << l.loop_ref_name << ", " << looping_var
                  << ");\n";
         }
@@ -500,18 +578,19 @@ std::string TopLevelVisitor::generate_code_cpu(Stmt *S, bool semicolon_at_end, s
             ending_braces++;
         }
         for (field_info &l : field_info_list) {
-            // If neighbour references exist, communicate them
-            if (!l.is_loop_local_dir) {
-                for (dir_ptr &d : l.dir_list)
-                    if (d.count > 0) {
-                        code << l.new_name << ".wait_gather(" << d.direxpr_s << ", "
-                             << loop_info.parity_str << ");\n";
+            for (const std::string &name : l.outside_loop_names()) {
+                // If neighbour references exist, communicate them
+                if (const auto dirs = gather_directions(l, name)) {
+                    for (const auto &[dir, guard] : *dirs) {
+                        code << guard << name << ".wait_gather(" << dir << ", " << loop_info.parity_str
+                             << ");\n";
                     }
-            } else {
-                code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                        "++HILA_dir_) {\n"
-                     << "  " << l.new_name << ".wait_gather(HILA_dir_, " << loop_info.parity_str
-                     << ");\n}\n";
+                } else {
+                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                            "++HILA_dir_) {\n"
+                         << "  " << name << ".wait_gather(HILA_dir_, " << loop_info.parity_str
+                         << ");\n}\n";
+                }
             }
         }
         // if (boundary_layer) code << "}\n";

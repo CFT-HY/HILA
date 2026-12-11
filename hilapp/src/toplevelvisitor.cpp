@@ -1,15 +1,26 @@
 #include "stringops.h"
 #include "hilapp.h"
 #include "toplevelvisitor.h"
+#include "clang/AST/ParentMapContext.h"
 #include "clang/AST/QualTypeNames.h"
 
+#include "idx_expr_evaluator.h"
+
+#include <algorithm>
 #include <sstream>
 #include <iostream>
 #include <string>
 
+/// The class template hila::default_boundary_condition<T>, which gives the default
+/// boundary condition of Field<T>.  Its explicit specializations (for user types) must
+/// be visible where Field specializations are inserted, like the types themselves.
+static ClassTemplateDecl *default_bc_template = nullptr;
+
 /////////
 /// Implementation of most toplevelvisitor methods
 /////////
+
+#define NEG_DIR_CONST_OFFSET 50
 
 // define the ptr to the visitor here
 TopLevelVisitor *g_TopLevelVisitor;
@@ -266,6 +277,8 @@ bool TopLevelVisitor::handle_field_X_expr(Expr *e, bool &is_assign, bool is_also
             }
 
             Expr *dirE = Op->getArg(1)->IgnoreImplicit();
+            lfe.dirE = dirE;
+            lfe.dir_negate = (strcmp(getOperatorSpelling(Op->getOperator()), "-") == 0);
             if (dirE->isIntegerConstantExpr(*Context)) {
                 llvm::APSInt result;
 
@@ -287,7 +300,7 @@ bool TopLevelVisitor::handle_field_X_expr(Expr *e, bool &is_assign, bool is_also
                 if (strcmp(ops, "+") == 0)
                     offset = 0;
                 else if (strcmp(ops, "-") == 0)
-                    offset = 50;
+                    offset = NEG_DIR_CONST_OFFSET;
                 else {
                     llvm::errs() << "This cannot happen, direction op " << ops << '\n';
                     exit(1);
@@ -295,7 +308,7 @@ bool TopLevelVisitor::handle_field_X_expr(Expr *e, bool &is_assign, bool is_also
 
                 lfe.is_constant_direction = true;
                 // constant_value is used to uniquely label directions.
-                // Give negative dirs an offset of 50.
+                // Give negative dirs an offset of NEG_DIR_CONST_OFFSET=50.
                 lfe.constant_value = result.getExtValue() + offset;
 
 
@@ -331,16 +344,66 @@ bool TopLevelVisitor::handle_field_X_expr(Expr *e, bool &is_assign, bool is_also
     //              << " Parity " << get_stmt_str(lfe.parityExpr)
     //              << "\n";
 
-    // Check that there are no local variable references up the AST of the name
+    // Check that there are no local variable references up the AST of the name, except in the
+    // index of a field selected as base[index], e.g. U[mu][X] inside foralldir(mu). The values
+    // the index can have are found after the loop has been traversed,
+    // with analyse_loop_local_field_refs()
     FieldRefChecker frc(*this);
     frc.TraverseStmt(lfe.nameExpr);
     if (frc.isLoopLocal()) {
 
-        llvm::errs() << "Loop local var type is " << frc.getLocalVarInfo()->type << '\n';
+        Expr *base = nullptr;
+        Expr *index = nullptr;
+        if (auto *OC = dyn_cast<CXXOperatorCallExpr>(lfe.nameExpr);
+            OC && OC->getOperator() == OO_Subscript && OC->getNumArgs() == 2) {
+            base = OC->getArg(0);
+            index = OC->getArg(1);
+        } else if (auto *ASE = dyn_cast<ArraySubscriptExpr>(lfe.nameExpr)) {
+            base = ASE->getBase();
+            index = ASE->getIdx();
+        }
 
-        reportDiag(DiagnosticsEngine::Level::Error, lfe.nameExpr->getSourceRange().getBegin(),
-                   "Field reference cannot depend on variable '%0' defined inside onsites-loop",
-                   frc.getLocalVarInfo()->name.c_str());
+        bool base_is_loop_local = false;
+        if (base) {
+            FieldRefChecker base_frc(*this);
+            base_frc.TraverseStmt(base);
+            base_is_loop_local = base_frc.isLoopLocal();
+        }
+
+        if (base == nullptr || base_is_loop_local ||
+            !index->getType()->isIntegralOrEnumerationType()) {
+            reportDiag(DiagnosticsEngine::Level::Error, lfe.nameExpr->getSourceRange().getBegin(),
+                       "Field reference cannot depend on variable '%0' defined inside "
+                       "onsites-loop, except through the index in field[index]",
+                       frc.getLocalVarInfo()->name.c_str());
+        } else if (lfe.is_written) {
+            reportDiag(DiagnosticsEngine::Level::Error, lfe.nameExpr->getSourceRange().getBegin(),
+                       "Assignment to a Field selected with an index that depends on variable "
+                       "'%0' defined inside onsites-loop is not supported",
+                       frc.getLocalVarInfo()->name.c_str());
+        } else if (lfe.is_offset) {
+            reportDiag(DiagnosticsEngine::Level::Error, lfe.nameExpr->getSourceRange().getBegin(),
+                       "Offset reference to a Field selected with an index that depends on "
+                       "variable '%0' defined inside onsites-loop is not supported",
+                       frc.getLocalVarInfo()->name.c_str());
+        } else if (index->HasSideEffects(*Context)) {
+            // the index expression is repeated in the generated code, once for each access
+            reportDiag(DiagnosticsEngine::Level::Error, index->getSourceRange().getBegin(),
+                       "The index of a Field selected with an index that depends on variable "
+                       "'%0' defined inside onsites-loop cannot have side effects",
+                       frc.getLocalVarInfo()->name.c_str());
+        } else if (target.vectorize || target.openacc) {
+            // TODO: vectorized and OpenACC targets
+            reportDiag(DiagnosticsEngine::Level::Error, lfe.nameExpr->getSourceRange().getBegin(),
+                       "Field selected with an index that depends on variable '%0' defined "
+                       "inside onsites-loop is supported only with the plain CPU and GPU "
+                       "targets",
+                       frc.getLocalVarInfo()->name.c_str());
+        } else {
+            lfe.is_loop_local_ref = true;
+            lfe.ref_base = base;
+            lfe.ref_index = index;
+        }
     }
 
     if (contains_random(lfe.fullExpr)) {
@@ -933,7 +996,12 @@ bool TopLevelVisitor::handle_constant_ref(Expr *E) {
 #endif
 
         // Value is fine
-        std::string value = std::to_string(result.getExtValue());
+        // (unsigned values above INT64_MAX, e.g. ~uint64_t(0), do not fit getExtValue())
+        std::string value;
+        if (result.isUnsigned() && result.getActiveBits() > 63)
+            value = std::to_string(result.getZExtValue()) + "ULL";
+        else
+            value = std::to_string(result.getExtValue());
         writeBuf->replace(DRE->getSourceRange(), value);
 
         // llvm::errs() << "   INT CONST VALUE IS " << value << '\n';
@@ -1029,6 +1097,7 @@ bool TopLevelVisitor::handle_full_loop_stmt(Stmt *ls, bool field_parity_ok) {
     loop_const_expr_ref_list.clear();
     loop_function_calls.clear();
     selection_info_list.clear();
+    field_function_call_list.clear();
 
     global.location.loop = ls->getSourceRange().getBegin();
     loop_info.clear_except_external();
@@ -1038,6 +1107,7 @@ bool TopLevelVisitor::handle_full_loop_stmt(Stmt *ls, bool field_parity_ok) {
     // the following is for taking the parity from next elem
     parsing_state.scope_level = 0;
     parsing_state.in_loop_body = true;
+    parsing_state.current_loop_body = ls;
     parsing_state.ast_depth = 0; // renormalize to the beginning of loop
     parsing_state.stmt_sequence = 0;
 
@@ -1045,11 +1115,13 @@ bool TopLevelVisitor::handle_full_loop_stmt(Stmt *ls, bool field_parity_ok) {
     TraverseStmt(ls);
 
     parsing_state.in_loop_body = false;
+    parsing_state.current_loop_body = nullptr;
     parsing_state.ast_depth = 0;
 
     // check and analyze the field expressions
     check_var_info_list();
     check_addrofops_and_refs(ls); // scan through the full loop again
+    analyse_loop_local_field_refs(ls);
     check_field_ref_list();
     process_loop_functions(); // revisit functions when vars are fully resolved
 
@@ -1090,6 +1162,42 @@ bool TopLevelVisitor::handle_full_loop_stmt(Stmt *ls, bool field_parity_ok) {
 ///  act on statements within the parity loops.  This is called
 ///  from VisitStmt() if the status state::in_loop_body is true
 ////////////////////////////////////////////////////////////////////////////////
+
+bool TopLevelVisitor::is_assignment_value_unused(Stmt *s) {
+
+    if (s->getBeginLoc().isMacroID() || s->getEndLoc().isMacroID())
+        return false;
+
+    // go up through possible ExprWithCleanups
+    const Stmt *cur = s;
+    while (true) {
+        auto parents = Context->getParents(*cur);
+        if (parents.size() != 1)
+            return false;
+        if (const ExprWithCleanups *EWC = parents[0].get<ExprWithCleanups>()) {
+            cur = EWC;
+            continue;
+        }
+        const Stmt *P = parents[0].get<Stmt>();
+        if (P == nullptr)
+            return false;
+        if (isa<CompoundStmt>(P))
+            return true;
+        if (const IfStmt *IS = dyn_cast<IfStmt>(P))
+            return cur == IS->getThen() || cur == IS->getElse();
+        if (const ForStmt *FS = dyn_cast<ForStmt>(P))
+            return cur == FS->getBody() || cur == FS->getInc();
+        if (const WhileStmt *WS = dyn_cast<WhileStmt>(P))
+            return cur == WS->getBody();
+        if (const DoStmt *DS = dyn_cast<DoStmt>(P))
+            return cur == DS->getBody();
+        if (const CXXForRangeStmt *RS = dyn_cast<CXXForRangeStmt>(P))
+            return cur == RS->getBody();
+        if (const SwitchCase *SC = dyn_cast<SwitchCase>(P))
+            return cur == SC->getSubStmt();
+        return false;
+    }
+}
 
 bool TopLevelVisitor::handle_loop_body_stmt(Stmt *s) {
 
@@ -1138,6 +1246,13 @@ bool TopLevelVisitor::handle_loop_body_stmt(Stmt *s) {
 
         TraverseStmt(assignee);
         is_assignment = false;
+
+        // Mark plain f[X] = ... -assignments, these can be written directly to the field
+        if (is_field_assign && !is_compound && !field_ref_list.empty() &&
+            field_ref_list.back().fullExpr == assignee->IgnoreParens()->IgnoreImplicit() &&
+            is_assignment_value_unused(s)) {
+            field_ref_list.back().assignExpr = cast<Expr>(s);
+        }
 
         TraverseStmt(assigned_expr);
         parsing_state.skip_children = 1;
@@ -1199,6 +1314,15 @@ bool TopLevelVisitor::handle_loop_body_stmt(Stmt *s) {
 
     // Check for function calls parameters. We need to determine if the
     // function can assign to the a field parameter (is not const).
+    // field functions access fields - handle these separately, see field_function.cpp
+    if (CallExpr *CE = dyn_cast<CallExpr>(s)) {
+        if (handle_field_function_call(CE)) {
+            parsing_state.skip_children = 1;
+            is_assignment = false;
+            return true;
+        }
+    }
+
     if (is_function_call_stmt(s)) {
 
         // remove loop const functions from loop body
@@ -1388,30 +1512,32 @@ bool TopLevelVisitor::handle_loop_body_stmt(Stmt *s) {
         TraverseStmt(s);
 
         // check also the conditionals - are these site dependent?
-        if (!loop_info.has_site_dependent_cond_or_index) {
-            Expr *condexpr = nullptr;
-            if (IfStmt *IS = dyn_cast<IfStmt>(s))
-                condexpr = IS->getCond();
-            else if (ForStmt *FS = dyn_cast<ForStmt>(s))
-                condexpr = FS->getCond();
-            else if (WhileStmt *WS = dyn_cast<WhileStmt>(s))
-                condexpr = WS->getCond();
-            else if (DoStmt *DS = dyn_cast<DoStmt>(s))
-                condexpr = DS->getCond();
-            else if (SwitchStmt *SS = dyn_cast<SwitchStmt>(s))
-                condexpr = SS->getCond();
-            else if (ConditionalOperator *CO = dyn_cast<ConditionalOperator>(s))
-                condexpr = CO->getCond();
+        Expr *condexpr = nullptr;
+        if (IfStmt *IS = dyn_cast<IfStmt>(s))
+            condexpr = IS->getCond();
+        else if (ForStmt *FS = dyn_cast<ForStmt>(s))
+            condexpr = FS->getCond();
+        else if (WhileStmt *WS = dyn_cast<WhileStmt>(s))
+            condexpr = WS->getCond();
+        else if (DoStmt *DS = dyn_cast<DoStmt>(s))
+            condexpr = DS->getCond();
+        else if (SwitchStmt *SS = dyn_cast<SwitchStmt>(s))
+            condexpr = SS->getCond();
+        else if (ConditionalOperator *CO = dyn_cast<ConditionalOperator>(s))
+            condexpr = CO->getCond();
 
-            if (condexpr != nullptr) {
+        if (condexpr != nullptr) {
+            if (!loop_info.has_site_dependent_cond_or_index) {
                 loop_info.has_site_dependent_cond_or_index =
                     is_site_dependent(condexpr, &loop_info.conditional_vars);
                 if (loop_info.has_site_dependent_cond_or_index)
                     loop_info.condExpr = condexpr;
-
-                // Flag general cond expression
-                loop_info.has_conditional = true;
             }
+
+            // Flag general cond expression.  This must be done even if site dependence
+            // was already found (eg. site dependent array index in the loop body),
+            // otherwise conditionally assigned fields are not read in first
+            loop_info.has_conditional = true;
         }
 
         parsing_state.ast_depth = 0;
@@ -1504,8 +1630,9 @@ int TopLevelVisitor::handle_field_specializations(ClassTemplateDecl *D) {
         count++;
         auto &args = spec->getTemplateArgs();
 
-        if (args.size() != 1) {
-            llvm::errs() << " *** Fatal: More than one type arg for Field<>\n";
+        // Field<T, BC>: element type T and boundary condition type BC
+        if (args.size() < 1 || args.size() > 2) {
+            llvm::errs() << " *** Fatal: Field<> should have 1 or 2 template arguments\n";
             exit(1);
         }
         if (TemplateArgument::ArgKind::Type != args.get(0).getKind()) {
@@ -1589,7 +1716,562 @@ bool TopLevelVisitor::TraverseDecl(Decl *D) {
 //////////////////////////////////////////////////////////////////////////////
 /// Process the Field<> -references appearing in this loop, and
 /// construct the field_info_list
-//////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////////////////////////////////////////////
+
+
+/// Find with one Idx_expr_evaluator run over the loop body
+///  - the values the index of a field reference like U[mu][X], where mu is
+///    defined inside the site loop, can have, and
+///  - the directions of nearest neighbour references like f[X + mu] or
+///    U[mu][X - mu] with a loop local direction, as (index value, direction)
+///    pairs, so that only these directions need to be gathered.
+/// Returns false if the index values can not be determined. If the directions
+/// can not be determined, all directions are gathered.
+/// Then the gathers that are needed only for some values of variables defined outside the loop
+/// are found, see evaluate_loop_params().
+
+// helper: nearest neighbour reference with a loop local direction. Not the refs synthesized
+// for field functions (no fullExpr), their directions are not tracked: all are gathered
+static bool has_loop_local_nb_dir(const field_ref &r) {
+    return r.is_direction && r.is_loop_local_dir && !r.is_offset && r.deep_k == 0 &&
+           r.dirE != nullptr && r.fullExpr != nullptr;
+}
+
+// helper: nearest neighbour reference whose direction is not loop local, e.g. f[X + e_x] or
+// f[mu][X + d] with d defined outside the loop
+static bool has_nb_dir(const field_ref &r) {
+    return r.is_direction && !r.is_loop_local_dir && !r.is_offset && r.deep_k == 0 &&
+           r.fullExpr != nullptr;
+}
+
+bool TopLevelVisitor::analyse_loop_local_field_refs(Stmt *loop_body) {
+
+    bool any = false;    // loop local indices or directions: their values are needed
+    bool any_nb = false; // nearest neighbour refs, for conditional gathers
+    for (field_ref &r : field_ref_list) {
+        if (r.is_loop_local_ref || has_loop_local_nb_dir(r))
+            any = true;
+        if (has_nb_dir(r))
+            any_nb = true;
+    }
+
+    Idx_expr_evaluator evaluator{};
+    if (!any) {
+        // Only for conditional gathers, e.g. f[X + e_x] inside `if (d != e_x)` with d defined
+        // outside the loop (see evaluate_loop_params()): if there are variables defined outside
+        // the loop that can be loop parameters. A failed evaluation is not an error then, the
+        // gathers are just done unconditionally. The vectorized code does not use these.
+        if (!any_nb || target.vectorize || find_loop_params(loop_body, evaluator).empty())
+            return true;
+    }
+    // unrelated variables are not tracked, e.g. loops with a run time bound
+    evaluator.only_relevant_vars = true;
+    bool ok = evaluator.init(global.currentFunctionDecl, loop_body, getASTContext());
+    if (ok) {
+        for (field_ref &r : field_ref_list) {
+            if (r.is_loop_local_ref)
+                evaluator.add_expr_to_tracking_list(r.ref_index);
+            if (has_loop_local_nb_dir(r)) {
+                // the direction together with the index of a field like U[mu]: only the
+                // combinations that occur, e.g. U[mu][X - mu] uses e_x with U[e_x] etc.
+                std::vector<const Expr *> child_exprs;
+                if (r.is_loop_local_ref)
+                    child_exprs.push_back(r.ref_index);
+                child_exprs.push_back(r.dirE);
+                evaluator.add_tuple_to_tracking_list(r.fullExpr, child_exprs);
+            }
+            // is the reference evaluated, see evaluate_loop_params()
+            if (has_nb_dir(r) && !r.is_loop_local_ref)
+                evaluator.add_expr_to_tracking_list(r.fullExpr);
+        }
+        ok = evaluator.exec();
+    }
+
+    bool all_found = ok || !any;
+    for (field_ref &r : field_ref_list) {
+        if (!r.is_loop_local_ref)
+            continue;
+
+        const auto [vals, reliable] = evaluator.get_vals_for_expr(r.ref_index);
+        if (!ok || vals == nullptr || !reliable) {
+            reportDiag(DiagnosticsEngine::Level::Error, r.ref_index->getSourceRange().getBegin(),
+                       "Could not determine the values index '%0' of Field '%1' can have in the "
+                       "onsites-loop (add option -idx-eval-diags to print internal diagnostics of "
+                       "the index eval)",
+                       get_stmt_str(r.ref_index).c_str(), get_stmt_str(r.nameExpr).c_str());
+            all_found = false;
+            continue;
+        }
+        r.ref_idx_set.clear();
+        for (const std::optional<int64_t> &v : *vals)
+            r.ref_idx_set.insert(v.value());
+
+        // warn no values: the reference is not on any execution path..
+        if (r.ref_idx_set.empty())
+            reportDiag(DiagnosticsEngine::Level::Warning, r.fullExpr->getSourceRange().getBegin(),
+                       "Field reference '%0' is never executed in the onsites-loop, the index "
+                       "'%1' has no possible values",
+                       get_stmt_str(r.fullExpr).c_str(), get_stmt_str(r.ref_index).c_str());
+    }
+
+    // The directions: X - dir is the opposite direction. A reference that is
+    // never evaluated has no directions, it is not executed.
+    const int ndirs = number_of_directions();
+    bool all_dirs_found = true;
+    // If not known, all directions are gathered, reported warning
+    auto report_dirs_not_found = [&](const field_ref &r) {
+        all_dirs_found = false;
+        reportDiag(DiagnosticsEngine::Level::Warning, r.parityExpr->getSourceRange().getBegin(),
+                   "Gathering all directions: could not determine the directions in field access "
+                   "'%0' in the onsites-loop. May result in unnecesary communications.",
+                   get_stmt_str(r.fullExpr).c_str());
+    };
+    for (field_ref &r : field_ref_list) {
+        if (!has_loop_local_nb_dir(r))
+            continue;
+        r.loop_local_dirs.clear();
+        r.loop_local_dirs_known = false;
+
+        const auto [tuples, reliable] = evaluator.get_tuples_for_expr(r.fullExpr);
+        if (!ok || tuples == nullptr || !reliable || ndirs <= 0) {
+            report_dirs_not_found(r);
+            continue;
+        }
+
+        bool valid = true;
+        for (const Value_tuple &t : *tuples) {
+            const int64_t idx = r.is_loop_local_ref ? t.front().value() : 0;
+            int64_t dir = t.back().value();
+            if (dir < 0 || dir >= ndirs) {
+                valid = false;
+                break;
+            }
+            if (r.dir_negate)
+                dir = ndirs - 1 - dir;
+            r.loop_local_dirs.insert({idx, dir});
+        }
+        r.loop_local_dirs_known = valid;
+        if (!valid)
+            report_dirs_not_found(r);
+    }
+
+    if (!all_found || !all_dirs_found) {
+        if (cmdline::idx_eval_diags) {
+            llvm::errs() << "---------- Idx_expr_evaluator internal diagnostics -----------\n";
+            evaluator.print_eval_diags(llvm::errs());
+            llvm::errs() << "--------------------------------------------------------------\n";
+        }
+    }
+
+    if (ok)
+        evaluate_loop_params(loop_body, evaluator);
+
+    return all_found;
+}
+
+/// The variables defined outside the site loop `loop_body` which can be loop parameters, see
+/// loop_param_info, with the number of their values. In the order of their first use.
+std::vector<std::pair<const VarDecl *, int64_t>>
+TopLevelVisitor::find_loop_params(Stmt *loop_body, const Idx_expr_evaluator &evaluator) {
+
+    std::set<const VarDecl *> loop_vars; // defined in the loop
+    std::vector<const VarDecl *> used;   // used in the loop, not defined there
+    std::function<void(const Stmt *)> walk = [&](const Stmt *S) {
+        if (S == nullptr)
+            return;
+        if (const auto *DS = dyn_cast<DeclStmt>(S)) {
+            for (const Decl *D : DS->decls())
+                if (const auto *VD = dyn_cast<VarDecl>(D))
+                    loop_vars.insert(VD);
+        } else if (const auto *DRE = dyn_cast<DeclRefExpr>(S)) {
+            if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+                VD && std::find(used.begin(), used.end(), VD) == used.end())
+                used.push_back(VD);
+        }
+        for (const Stmt *child : S->children())
+            walk(child);
+    };
+    walk(loop_body);
+
+    const int ndim = number_of_directions() / 2;
+    std::vector<std::pair<const VarDecl *, int64_t>> params;
+    for (const VarDecl *VD : used) {
+        // a local variable of the function, readable before the loop with its name. Not
+        // e.g. a parameter of a lambda in the loop
+        if (loop_vars.count(VD) || !isa<FunctionDecl>(VD->getDeclContext()) ||
+            VD->getDeclContext() != global.currentFunctionDecl)
+            continue;
+        const QualType T = VD->getType();
+        if (T->isReferenceType() || T.isVolatileQualified() ||
+            VD->isUsableInConstantExpressions(*Context) || evaluator.escaped.contains(VD) ||
+            !evaluator.is_relevant(VD))
+            continue;
+
+        int64_t size = 0;
+        if (T->isBooleanType()) {
+            size = 2;
+        } else if (const auto *ET = T->getAs<EnumType>()) {
+            const EnumDecl *ED = ET->getDecl();
+            if (ED->getName() == "Direction") {
+                // a Direction from foralldir(), negative directions are other values
+                size = ndim;
+            } else {
+                // an enum with values 0 ... n-1
+                std::set<int64_t> values;
+                for (const EnumConstantDecl *EC : ED->enumerators())
+                    values.insert(EC->getInitVal().getExtValue());
+                if (!values.empty() && *values.begin() == 0 &&
+                    *values.rbegin() == static_cast<int64_t>(values.size()) - 1 &&
+                    values.size() <= 16)
+                    size = values.size();
+            }
+        }
+        if (size > 0)
+            params.push_back({VD, size});
+    }
+    return params;
+}
+
+/// Gathers needed only for some values of the variables defined outside the loop, e.g. d1 in
+///     foralldir(d1) onsites(ALL) foralldir(d2) if (d2 != d1) s[X] += f[d2][X + d1];
+/// where f[d1] is not gathered in direction d1: evaluate the loop body for each combination of
+/// the values of these loop parameters, and record in field_ref::param_use with which
+/// combinations each (index value, direction) of the nearest neighbour references is used.
+/// The evaluator has been run with unknown values of the parameters, this is used for the
+/// other values. See loop_param_info.
+void TopLevelVisitor::evaluate_loop_params(Stmt *loop_body, Idx_expr_evaluator &evaluator) {
+
+    loop_param_info &params = loop_info.params;
+    params.clear();
+
+    // The references whose uses are recorded. Only the ones that were evaluated with the
+    // unknown values: then the evaluation finds them (an expression it does not go into could
+    // hide a reference, which then would look unused)
+    std::vector<field_ref *> refs;
+    for (field_ref &r : field_ref_list) {
+        bool seen = false;
+        if (has_loop_local_nb_dir(r)) {
+            const auto [tuples, reliable] = evaluator.get_tuples_for_expr(r.fullExpr);
+            seen = tuples && !tuples->empty();
+        } else if (has_nb_dir(r)) {
+            const auto [vals, reliable] =
+                evaluator.get_vals_for_expr(r.is_loop_local_ref ? r.ref_index : r.fullExpr);
+            seen = vals && !vals->empty();
+        }
+        if (seen)
+            refs.push_back(&r);
+    }
+    if (refs.empty())
+        return;
+
+    // the parameters, as many as fit
+    std::vector<const VarDecl *> vars;
+    for (const auto &[VD, size] : find_loop_params(loop_body, evaluator)) {
+        const uint64_t n = (params.n_combos == 0 ? 1 : params.n_combos) * size;
+        if (n > loop_param_info::max_combos)
+            continue;
+        vars.push_back(VD);
+        params.names.push_back(VD->getNameAsString());
+        params.sizes.push_back(size);
+        params.n_combos = n;
+    }
+    if (vars.empty())
+        return;
+
+    const int ndirs = number_of_directions();
+    for (uint64_t c = 0; c < params.n_combos; c++) {
+        const uint64_t bit = uint64_t(1) << c;
+        evaluator.initial_vars.clear();
+        uint64_t rest = c;
+        for (size_t j = 0; j < vars.size(); j++) {
+            evaluator.initial_vars[vars[j]] = rest % params.sizes[j];
+            rest /= params.sizes[j];
+        }
+        if (!evaluator.exec()) {
+            params.failed_combos |= bit;
+            continue;
+        }
+
+        for (field_ref *r : refs) {
+            if (has_loop_local_nb_dir(*r)) {
+                const auto [tuples, reliable] = evaluator.get_tuples_for_expr(r->fullExpr);
+                if (tuples == nullptr || !reliable) {
+                    r->param_use_any |= bit;
+                    continue;
+                }
+                for (const Value_tuple &t : *tuples) {
+                    const int64_t idx = r->is_loop_local_ref ? t.front().value() : 0;
+                    int64_t dir = t.back().value();
+                    if (dir < 0 || dir >= ndirs) {
+                        r->param_use_any |= bit;
+                        break;
+                    }
+                    if (r->dir_negate)
+                        dir = ndirs - 1 - dir;
+                    r->param_use[{idx, dir}] |= bit;
+                }
+            } else if (r->is_loop_local_ref) {
+                // the index values with which the reference is evaluated
+                const auto [vals, reliable] = evaluator.get_vals_for_expr(r->ref_index);
+                if (vals == nullptr || !reliable) {
+                    r->param_use_any |= bit;
+                    continue;
+                }
+                for (const std::optional<int64_t> &v : *vals)
+                    r->param_use[{v.value(), -1}] |= bit;
+            } else {
+                // is the reference evaluated (its value is not an integer, it is unknown)
+                const auto [vals, reliable] = evaluator.get_vals_for_expr(r->fullExpr);
+                if (vals == nullptr)
+                    r->param_use_any |= bit;
+                else if (!vals->empty())
+                    r->param_use[{0, -1}] |= bit;
+            }
+        }
+    }
+    evaluator.initial_vars.clear();
+
+    for (field_ref *r : refs)
+        r->param_use_known = true;
+}
+
+
+/// The number of elements of `base`, if it is an array or std::array, otherwise nullopt
+static std::optional<uint64_t> static_array_size(const Expr *base, ASTContext &ctx) {
+    const QualType type =
+        base->IgnoreParenImpCasts()->getType().getNonReferenceType().getCanonicalType();
+    if (const ConstantArrayType *CAT = ctx.getAsConstantArrayType(type))
+        return CAT->getSize().getZExtValue();
+    if (const auto *CTSD =
+            dyn_cast_or_null<ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl())) {
+        const TemplateArgumentList &args = CTSD->getTemplateArgs();
+        if (CTSD->getName() == "array" && CTSD->isInStdNamespace() && args.size() == 2 &&
+            args[1].getKind() == TemplateArgument::Integral)
+            return args[1].getAsIntegral().getZExtValue();
+    }
+    return std::nullopt;
+}
+
+/// Emit warning about the index values of a field with a loop local index, e.g. array_of_fields[i],
+/// if they may be out of the bounds of array_of_fields: all the fields array_of_fields[i] may be
+/// accessed before the loop, also for values that are never used if the analysis over-approximates
+/// them, e.g. for conditions it can not evaluate. For example: const int na = n_active; // 2 at run
+/// time onsites (ALL) {
+///     for (int i = 0; i < 4; i++)
+///         if (i < na) f[X] += array_of_fields[i][X];   // = std::array<Field<double>, 2>
+/// }
+/// the above would get possible values for i={0,1,2,3} and generate checks for those, leading to
+/// out of bounds accessess of array_of_fields..
+/// TODO: could try to handle these cases better..
+///
+/// No warning if the values are within the size of an array or std::array, or if a
+/// Direction index is in [0, NDIM) (GaugeField etc. have NDIM elements). An error if the size of
+/// an array or std::array is known and the values exceed it. Returns false on error.
+bool TopLevelVisitor::check_loop_local_ref_bounds(const field_info &fi) {
+    if (!fi.is_loop_local_ref || fi.ref_idx_set.empty())
+        return true;
+
+    const field_ref *first = nullptr;
+    std::string indices; // the index expressions
+    std::set<std::string> seen;
+    for (const field_ref *ref : fi.ref_list) {
+        if (!ref->is_loop_local_ref)
+            continue;
+        if (first == nullptr)
+            first = ref;
+        const std::string idx = get_stmt_str(ref->ref_index);
+        if (seen.insert(idx).second)
+            indices += (indices.empty() ? "" : ", ") + idx;
+    }
+    if (first == nullptr)
+        return true;
+
+    const int64_t min = *fi.ref_idx_set.begin();
+    const int64_t max = *fi.ref_idx_set.rbegin();
+    const std::optional<uint64_t> size = static_array_size(first->ref_base, *Context);
+
+    if (size.has_value() && min >= 0 && static_cast<uint64_t>(max) < *size)
+        return true;
+    if (!size.has_value() && fi.ref_index_type == "Direction" && min >= 0 &&
+        max < number_of_directions() / 2)
+        return true;
+
+    std::string msg = "The index analysis gives a range `" + indices + "` = [" + std::to_string(min) +
+                      " ... " + std::to_string(max) + "] for Field '" + fi.old_name + "'";
+    if (size.has_value()) {
+        // the generated code is certain to access out of bounds: an error
+        msg += ", but '" + fi.ref_base_str + "' has " + std::to_string(*size) +
+               " elements. The generated code accesses the fields of all these index values "
+               "before the loop, which would be out of bounds (the values can be an "
+               "over-approximation of the values used at run time).";
+        reportDiag(DiagnosticsEngine::Level::Error, first->ref_index->getSourceRange().getBegin(),
+                   "%0", msg.c_str());
+        return false;
+    } else {
+        msg += ". The generated code accesses the fields of all these index values before the "
+               "loop: make sure '" +
+               fi.ref_base_str + "' has ";
+        msg += (min >= 0) ? "at least " + std::to_string(max + 1) + " elements"
+                          : "elements for all these index values";
+        msg += ", otherwise the program may crash";
+    }
+    reportDiag(DiagnosticsEngine::Level::Warning, first->ref_index->getSourceRange().getBegin(),
+               "%0", msg.c_str());
+    return true;
+}
+
+
+/// The number of directions NDIRS = 2 * NDIM, TODO: is this the best way to do this...
+int TopLevelVisitor::number_of_directions() {
+    static int ndirs = -1;
+    if (ndirs < 0) {
+        ndirs = 0;
+        std::string arg;
+        if (is_macro_defined("NDIM", &arg)) {
+            const int ndim = std::atoi(arg.c_str());
+            if (ndim >= 1)
+                ndirs = 2 * ndim;
+        } else {
+            assert(false &&
+                   "The macro NDIM is not defined. Dont know what to do regarding directions..");
+        }
+    }
+    return ndirs;
+}
+
+
+/// The directions to gather before the loop for the Field variable `name` of
+/// field l (one of l.outside_loop_names()), as Direction expressions, each with a guard if the
+/// gather is needed only for some values of the loop parameters (see loop_param_info).
+/// std::nullopt: gather all directions, because a direction depends on a loop
+/// local variable whose values are not known.
+std::optional<std::vector<gather_dir>>
+TopLevelVisitor::gather_directions(const field_info &l, const std::string &name) {
+
+    if (l.is_loop_local_dir && !l.loop_local_dirs_known)
+        return std::nullopt;
+
+    // the index value of the Field variable, 0 if the field does not have a loop local index
+    int64_t idx = 0;
+    if (l.is_loop_local_ref) {
+        auto value = l.ref_idx_set.begin();
+        for (const std::string &n : l.outside_loop_names()) {
+            if (n == name) {
+                idx = *value;
+                break;
+            }
+            ++value;
+        }
+    }
+
+    const int ndirs = number_of_directions();
+    const loop_param_info &params = loop_info.params;
+
+    // the combinations of the loop parameter values with which the references use the index
+    // value idx and direction dir (-1 for the direction of the reference), see field_ref
+    auto combos = [&](const std::vector<field_ref *> &refs, int64_t dir) -> uint64_t {
+        uint64_t mask = 0;
+        for (const field_ref *r : refs) {
+            if (!r->param_use_known)
+                return params.all_combos();
+            mask |= r->param_use_any;
+            if (const auto it = r->param_use.find({idx, dir}); it != r->param_use.end())
+                mask |= it->second;
+        }
+        return mask;
+    };
+
+    // the directions, a direction number (-1 if not known) is gathered once
+    struct entry {
+        std::string dir;
+        int64_t number;
+        uint64_t mask;
+    };
+    std::vector<entry> entries;
+    auto add = [&](const std::string &dir, int64_t number, uint64_t mask) {
+        if (number >= 0) {
+            for (entry &e : entries) {
+                if (e.number == number) {
+                    e.mask |= mask;
+                    return;
+                }
+            }
+        }
+        entries.push_back({dir, number, mask});
+    };
+
+    for (const dir_ptr &d : l.dir_list) {
+        if (d.count == 0 || d.is_loop_local_dir)
+            continue;
+        int64_t number = -1;
+        if (d.is_constant_direction && ndirs > 0) {
+            // constant_value is the direction, + NEG_DIR_CONST_OFFSET for X - dir
+            number = (d.constant_value >= NEG_DIR_CONST_OFFSET)
+                         ? ndirs - 1 - (d.constant_value - NEG_DIR_CONST_OFFSET)
+                         : d.constant_value;
+        }
+        add(d.direxpr_s, number, combos(d.ref_list, -1));
+    }
+    if (l.is_loop_local_dir) {
+        const auto it = l.loop_local_gather_dirs.find(idx);
+        if (it != l.loop_local_gather_dirs.end()) {
+            std::vector<field_ref *> refs;
+            for (field_ref *r : l.ref_list)
+                if (r->is_loop_local_dir && !r->is_offset && r->deep_k == 0)
+                    refs.push_back(r);
+            for (int64_t n : it->second)
+                add("static_cast<Direction>(" + std::to_string(n) + ")", n, combos(refs, n));
+        }
+    }
+
+    std::vector<gather_dir> dirs;
+    for (const entry &e : entries) {
+        std::string guard;
+        const uint64_t mask = e.mask | params.failed_combos;
+        if (params.n_combos > 0 && (mask & params.all_combos()) != params.all_combos()) {
+            std::stringstream ss;
+            ss << "if (HILA_param_bit_ & 0x" << std::hex
+               << (mask | loop_param_info::other_values_bit) << "ull) ";
+            guard = ss.str();
+        }
+        dirs.push_back({e.dir, guard});
+    }
+    return dirs;
+}
+
+/// The declaration of HILA_param_bit_ used in the guards of the gathers, see loop_param_info.
+/// Empty if there are no guards
+std::string TopLevelVisitor::loop_param_bit_decl() {
+    const loop_param_info &params = loop_info.params;
+    // the vectorized code does not use gather_directions()
+    if (params.n_combos == 0 || target.vectorize)
+        return "";
+
+    bool guards = false;
+    for (const field_info &l : field_info_list)
+        for (const std::string &name : l.outside_loop_names())
+            if (const auto dirs = gather_directions(l, name))
+                for (const gather_dir &d : *dirs)
+                    guards = guards || !d.guard.empty();
+    if (!guards)
+        return "";
+
+    std::string in_range, combo, names;
+    int64_t stride = 1;
+    for (size_t j = 0; j < params.names.size(); j++) {
+        names += (j > 0 ? ", " : "") + params.names[j];
+        const std::string v = "static_cast<uint64_t>(" + params.names[j] + ")";
+        in_range += (j > 0 ? " && " : "") + v + " < " + std::to_string(params.sizes[j]);
+        combo += (j > 0 ? " + " : "") + (stride > 1 ? std::to_string(stride) + " * " : "") + v;
+        stride *= params.sizes[j];
+    }
+    return "// the combination of the values of " + names +
+           " for the gathers, see loop_param_info in hilapp\n"
+           "const uint64_t HILA_param_bit_ = (" +
+           in_range + ") ? uint64_t(1) << (" + combo + ") : uint64_t(1) << 63;\n";
+}
+
+/////////////////////////////////////////////////////////////////////////////
 
 bool TopLevelVisitor::check_field_ref_list() {
 
@@ -1599,48 +2281,64 @@ bool TopLevelVisitor::check_field_ref_list() {
 
     field_info_list.clear();
 
+    // find the field_info of field expression nameExpr, add new if not found.
+    // For a field with a loop local index give also the reference p: these with the same base,
+    // e.g. U[mu] in two foralldir(mu) loops or U[mu] and U[nu], are the same field. They have the
+    // same set of fields they can be, and in the loop body each reference uses its own expression.
+    auto find_field_info = [&](Expr *nameExpr, const field_ref *p = nullptr) -> field_info * {
+        const bool loop_local_ref = (p != nullptr && p->is_loop_local_ref);
+        std::string ref_index_type;
+        if (loop_local_ref)
+            ref_index_type =
+                p->ref_index->getType().getUnqualifiedType().getCanonicalType().getAsString(PP);
+
+        // search for duplicates
+        for (field_info &li : field_info_list) {
+            if (loop_local_ref
+                    ? (li.is_loop_local_ref && li.ref_base_str == get_stmt_str(p->ref_base) &&
+                       li.ref_index_type == ref_index_type)
+                    : (!li.is_loop_local_ref && is_duplicate_expr(li.nameExpr, nameExpr))) {
+                return &li;
+            }
+        }
+
+        field_info lfv;
+        lfv.old_name = get_stmt_str(nameExpr);
+        // all template arguments, Field<T, BC>
+        lfv.type_template =
+            nameExpr->getType().getCanonicalType().getUnqualifiedType().getAsString(PP_full);
+        if (lfv.type_template.find("Field", 0) != 0) {
+            reportDiag(DiagnosticsEngine::Level::Error, nameExpr->getSourceRange().getBegin(),
+                       "confused: type of Field expression?");
+            no_errors = false;
+        }
+        lfv.type_template.erase(0, 5); // Remove "Field"  from Field<T, BC>
+
+        // element type T of Field<T, BC>, from the template argument
+        lfv.element_type = field_element_type(nameExpr->getType(), PP);
+
+        lfv.nameExpr = nameExpr; // store the first nameExpr to this field
+
+        if (loop_local_ref) {
+            lfv.is_loop_local_ref = true;
+            lfv.ref_base_str = get_stmt_str(p->ref_base);
+            lfv.ref_index_type = ref_index_type;
+        }
+
+        field_info_list.push_back(lfv);
+        return &field_info_list.back();
+    };
+
     for (field_ref &p : field_ref_list) {
 
-        std::string name = get_stmt_str(p.nameExpr);
+        field_info *fip = find_field_info(p.nameExpr, &p);
 
-        field_info *fip = nullptr;
-
-        // search for duplicates: if found, lfip is non-null
-
-        for (field_info &li : field_info_list) {
-            if (is_duplicate_expr(li.nameExpr, p.nameExpr)) {
-                //  if (name.compare(li.old_name) == 0) {
-                fip = &li;
-                break;
-            }
-        }
-
-        if (fip == nullptr) {
-            field_info lfv;
-            lfv.old_name = name;
-            lfv.type_template = get_expr_type(p.nameExpr);
-            if (lfv.type_template.find("Field", 0) != 0) {
-                reportDiag(DiagnosticsEngine::Level::Error, p.nameExpr->getSourceRange().getBegin(),
-                           "confused: type of Field expression?");
-                no_errors = false;
-            }
-            lfv.type_template.erase(0, 5); // Remove "Field"  from Field<T>
-
-            // get also the fully canonical Field<T>  type.
-            lfv.element_type =
-                p.nameExpr->getType().getUnqualifiedType().getCanonicalType().getAsString(PP);
-            int a = lfv.element_type.find('<') + 1;
-            int b = lfv.element_type.rfind('>') - a;
-            lfv.element_type = lfv.element_type.substr(a, b);
-
-            lfv.nameExpr = p.nameExpr; // store the first nameExpr to this field
-
-            field_info_list.push_back(lfv);
-            fip = &field_info_list.back();
-        }
         // now fip points to the right info element
         // copy that to lf reference
         p.info = fip;
+
+        // a field with a loop local index may be any of the fields with the possible values
+        fip->ref_idx_set.insert(p.ref_idx_set.begin(), p.ref_idx_set.end());
 
         if (p.is_written && !fip->is_written) {
             // first write to this field var
@@ -1666,8 +2364,18 @@ bool TopLevelVisitor::check_field_ref_list() {
 
         if (p.is_direction) {
 
-            if (p.is_loop_local_dir)
+            if (p.is_loop_local_dir) {
                 fip->is_loop_local_dir = true;
+
+                // the directions to gather for the loop local direction, see
+                // analyse_loop_local_field_refs()
+                if (!p.is_offset && p.deep_k == 0) {
+                    if (!p.loop_local_dirs_known)
+                        fip->loop_local_dirs_known = false;
+                    for (const auto &[idx, dir] : p.loop_local_dirs)
+                        fip->loop_local_gather_dirs[idx].insert(dir);
+                }
+            }
 
             // does this dir with this field name exist before?
             // Use is_duplicate_expr() to resolve the ptr, it has (some) intelligence to
@@ -1679,8 +2387,30 @@ bool TopLevelVisitor::check_field_ref_list() {
                     found = false; // deep halo refs only with equal depth
                 } else if (p.is_constant_direction) {
                     found = (dp.is_constant_direction && dp.constant_value == p.constant_value);
-                } else {
+                } else if (dp.parityExpr != nullptr && p.parityExpr != nullptr) {
                     found = is_duplicate_expr(dp.parityExpr, p.parityExpr);
+                } else if (dp.dirE != nullptr && p.dirE != nullptr) {
+                    // field function refs have only the direction expression
+                    found = !dp.is_constant_direction && dp.dir_negate == p.dir_negate &&
+                            is_duplicate_expr(dp.dirE, p.dirE);
+                } else if (dp.deep_k > 0) {
+                    // field function deep halo refs: direction expression or constant
+                    found = dp.deep_negate == p.deep_negate &&
+                            ((dp.deep_dirExpr && p.deep_dirExpr &&
+                              is_duplicate_expr(dp.deep_dirExpr, p.deep_dirExpr)) ||
+                             (!dp.deep_dirExpr && !p.deep_dirExpr &&
+                              dp.deep_dir_str == p.deep_dir_str));
+                } else if (dp.is_offset && p.is_offset) {
+                    // field function offsets: the offset as text, without whitespace
+                    auto strip = [](std::string s) {
+                        s.erase(std::remove_if(s.begin(), s.end(),
+                                               [](unsigned char c) { return std::isspace(c); }),
+                                s.end());
+                        return s;
+                    };
+                    found = strip(dp.direxpr_s) == strip(p.direxpr_s);
+                } else {
+                    found = false;
                 }
 
                 if (found) {
@@ -1693,11 +2423,14 @@ bool TopLevelVisitor::check_field_ref_list() {
             if (!found) {
                 dir_ptr dp;
                 dp.parityExpr = p.parityExpr;
+                dp.dirE = p.dirE;
+                dp.dir_negate = p.dir_negate;
                 dp.count = (p.is_offset == false && p.deep_k == 0);
                 dp.is_offset = p.is_offset;
                 dp.deep_k = p.deep_k;
                 dp.deep_dirExpr = p.deep_dirExpr;
                 dp.deep_negate = p.deep_negate;
+                dp.deep_dir_str = p.deep_dir_str;
                 dp.is_constant_direction = p.is_constant_direction;
                 dp.constant_value = p.constant_value;
                 dp.is_loop_local_dir = p.is_loop_local_dir;
@@ -1709,6 +2442,49 @@ bool TopLevelVisitor::check_field_ref_list() {
             }
         } // Direction
     } // p-loop
+
+    // Fields accessed in field functions (field_function.cpp).  In the value form the
+    // accesses are in field_ref_list.  Otherwise neighbours are accessed with the
+    // direction unknown here, gather all directions as with loop local dirs
+    for (field_function_call &fc : field_function_call_list) {
+        if (fc.ffi->value_form)
+            continue;
+        for (unsigned i = 0; i < fc.call->getNumArgs() && i < fc.ffi->param_kind.size(); i++) {
+            Expr *arg = fc.call->getArg(i);
+            if (fc.ffi->param_kind[i] != ff_param::FIELD || isa<CXXDefaultArgExpr>(arg))
+                continue;
+
+            field_info *fip = find_field_info(arg->IgnoreImplicit());
+            if (fc.ffi->read_nb[i]) {
+                fip->is_read_nb = true;
+                fip->is_loop_local_dir = true;
+                // the directions are not known: all are gathered, see gather_directions()
+                fip->loop_local_dirs_known = false;
+            }
+            if (fc.ffi->read_atX[i])
+                fip->is_read_atX_in_func = true;
+        }
+    }
+
+    // A field written in the loop cannot be read in a field function which accesses the
+    // field: the value at X is written at the end of the loop body.  In the value form the
+    // value is passed as usual
+    for (field_function_call &fc : field_function_call_list) {
+        if (fc.ffi->value_form)
+            continue;
+        for (unsigned i = 0; i < fc.call->getNumArgs() && i < fc.ffi->param_kind.size(); i++) {
+            Expr *arg = fc.call->getArg(i);
+            if (fc.ffi->param_kind[i] != ff_param::FIELD || isa<CXXDefaultArgExpr>(arg))
+                continue;
+            if (find_field_info(arg->IgnoreImplicit())->is_written) {
+                reportDiag(DiagnosticsEngine::Level::Error, arg->getBeginLoc(),
+                           "Field '%0' is assigned to in this loop and cannot be passed to a "
+                           "field function (prototype limitation)",
+                           get_stmt_str(arg).c_str());
+                no_errors = false;
+            }
+        }
+    }
 
     // Deep halo refs cannot be used if the field is written in the loop (the halo would
     // be read while the field changes).  Use the shift-copy method for these.
@@ -1726,6 +2502,34 @@ bool TopLevelVisitor::check_field_ref_list() {
                 }
             }
         }
+    }
+
+    // A field with a loop local index, e.g. U[mu], may be the same Field as a field written in
+    // the loop, e.g. U[e_x]. That is not supported..
+    for (field_info &l : field_info_list) {
+        if (!l.is_loop_local_ref)
+            continue;
+        for (field_info &w : field_info_list) {
+            if (!w.is_written)
+                continue;
+            std::string w_base = w.old_name;
+            Expr *wn = w.nameExpr->IgnoreParenImpCasts();
+            if (auto *OC = dyn_cast<CXXOperatorCallExpr>(wn);
+                OC && OC->getOperator() == OO_Subscript && OC->getNumArgs() == 2)
+                w_base = get_stmt_str(OC->getArg(0));
+            else if (auto *ASE = dyn_cast<ArraySubscriptExpr>(wn))
+                w_base = get_stmt_str(ASE->getBase());
+
+            if (w_base == l.ref_base_str || w.old_name == l.ref_base_str) {
+                reportDiag(DiagnosticsEngine::Level::Error, l.nameExpr->getSourceRange().getBegin(),
+                           "Field '%0' may be the same Field as '%1', which is assigned to in "
+                           "the onsites-loop. This is not supported.",
+                           l.old_name.c_str(), w.old_name.c_str());
+                no_errors = false;
+            }
+        }
+        if (!check_loop_local_ref_bounds(l))
+            no_errors = false;
     }
 
     for (field_info &l : field_info_list) {
@@ -1748,11 +2552,13 @@ bool TopLevelVisitor::check_field_ref_list() {
 
                     if (loop_info.parity_value == Parity::all) {
 
+                        // field function refs: point to the call
+                        Expr *where = p->fullExpr ? p->fullExpr : p->ff_call;
                         reportDiag(DiagnosticsEngine::Level::Error,
-                                   p->parityExpr->getSourceRange().getBegin(),
+                                   where->getSourceRange().getBegin(),
                                    "simultaneous access '%0' and assignment '%1' not "
                                    "allowed with parity ALL",
-                                   get_stmt_str(p->fullExpr).c_str(), l.old_name.c_str());
+                                   get_stmt_str(where).c_str(), l.old_name.c_str());
                         no_errors = false;
                         found_error = true;
 
@@ -2444,6 +3250,17 @@ bool TopLevelVisitor::VisitFunctionDecl(FunctionDecl *f) {
 
     // llvm::errs() << "Function " << f->getNameInfo().getName() << "\n";
 
+    // Field functions are rewritten in place, see field_function.cpp.  Templates are
+    // rewritten when called in a loop, non-templates always (the original body
+    // would not link)
+    if (is_field_function(f)) {
+        if (f->isThisDeclarationADefinition() && f->hasBody() &&
+            f->getTemplatedKind() == FunctionDecl::TemplatedKind::TK_NonTemplate)
+            get_field_function(f);
+        parsing_state.skip_children = 1;
+        return true;
+    }
+
     if (f->isThisDeclarationADefinition() && f->hasBody()) {
 
         // llvm::errs() << "LOOKING AT FUNC " << f->getQualifiedNameAsString() << " on
@@ -2709,7 +3526,7 @@ void TopLevelVisitor::specialize_function_or_method(FunctionDecl *f) {
     // FInally produce the function return type and full name + possible templ. args.
 
     // put right return type and function name
-    funcBuf.insert(0, f->getQualifiedNameAsString() + template_args, true, true);
+    funcBuf.insert(0, qualified_name(f) + template_args, true, true);
     if (!is_special) {
         // Declarations with a trailing return type behave weirdly, they have empty
         // ReturnTypeSourceRange, but the getDeclaredReturnType is the explicit return
@@ -2724,11 +3541,11 @@ void TopLevelVisitor::specialize_function_or_method(FunctionDecl *f) {
             // Normal case, just add the declared return type.
             // fully qualified: the specialization may be outside the namespace where the
             // type names are visible
-            funcBuf.insert(0,
-                           TypeName::getFullyQualifiedName(f->getDeclaredReturnType(), *Context,
-                                                           PP) +
-                               " ",
-                           true, true);
+            funcBuf.insert(
+                0,
+                TypeName::getFullyQualifiedName(f->getDeclaredReturnType(), *Context, PP_full) +
+                    " ",
+                true, true);
         }
     }
 
@@ -2774,7 +3591,8 @@ void TopLevelVisitor::specialize_function_or_method(FunctionDecl *f) {
     // insert after the current toplevedecl
     std::stringstream sb;
     sb << "\n\n// ++++++++ hilapp generated function/method specialization\n"
-       << funcBuf.dump() << "\n// ++++++++\n\n" << spec_post;
+       << funcBuf.dump() << "\n// ++++++++\n\n"
+       << spec_post;
 
     // buffer is not necessarily in toplevelBuf, so:
 
@@ -2856,6 +3674,9 @@ bool TopLevelVisitor::VisitClassTemplateDecl(ClassTemplateDecl *D) {
         if (D->getNameAsString() == "Field") {
             handle_field_specializations(D);
         }
+        if (D->getQualifiedNameAsString() == "hila::default_boundary_condition") {
+            default_bc_template = D;
+        }
         // global.in_class_template = false;
 
         // Now do traverse the template naturally
@@ -2928,8 +3749,7 @@ bool TopLevelVisitor::handle_global_var_decl(Decl *D) {
                 // with a macro expanding to nothing (e.g. HILA_GPU_EXTERN), so look from the
                 // first non-blank character of the line
                 SourceLocation line_start = srcMgr.getExpansionLoc(D->getBeginLoc());
-                while (line_start.isValid() &&
-                       srcMgr.getFileOffset(line_start) > 0 &&
+                while (line_start.isValid() && srcMgr.getFileOffset(line_start) > 0 &&
                        getChar(line_start.getLocWithOffset(-1)) != '\n')
                     line_start = line_start.getLocWithOffset(-1);
                 while (line_start.isValid() && std::isspace(getChar(line_start)) &&
@@ -3053,10 +3873,91 @@ bool TopLevelVisitor::VisitType(Type *T) {
 ///
 /////////////////////////////////////////////////////////////////////////////////
 
-/// Namespaces enclosing declaration D, outermost first
-static std::vector<const NamespaceDecl *> enclosing_namespaces(const Decl *D) {
+/// Explicit specialization hila::default_boundary_condition<t> located after ip, or nullptr
+static const RecordDecl *default_bc_specialization_after(QualType t, SourceLocation ip,
+                                                         ASTContext *Context,
+                                                         SourceManager &srcMgr) {
+    if (default_bc_template == nullptr)
+        return nullptr;
+    for (auto *spec : default_bc_template->specializations()) {
+        if (!spec->isExplicitSpecialization())
+            continue;
+        const TemplateArgumentList &args = spec->getTemplateArgs();
+        if (args.size() < 1 || args.get(0).getKind() != TemplateArgument::Type)
+            continue;
+        if (Context->hasSameType(args.get(0).getAsType(), t) &&
+            srcMgr.isBeforeInTranslationUnit(ip, spec->getSourceRange().getBegin()))
+            return spec;
+    }
+    return nullptr;
+}
+
+/// True if location sl is inside a "#ifdef HILAPP" (or "#if defined(HILAPP)") block, i.e. the
+/// code is seen only by hilapp and removed when the output is compiled.  Scans the
+/// preprocessor conditionals of the file up to sl.
+static bool is_in_hilapp_only_block(SourceLocation sl, SourceManager &SM) {
+    sl = SM.getExpansionLoc(sl);
+    if (sl.isInvalid())
+        return false;
+    bool invalid = false;
+    llvm::StringRef buf = SM.getBufferData(SM.getFileID(sl), &invalid);
+    if (invalid)
+        return false;
+    const std::string text = buf.str();
+    const size_t end = SM.getFileOffset(sl);
+
+    auto starts = [](const std::string &s, const char *w) { return s.rfind(w, 0) == 0; };
+    auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t");
+        if (a == std::string::npos)
+            return std::string();
+        size_t b = s.find_last_not_of(" \t\r");
+        return s.substr(a, b - a + 1);
+    };
+
+    std::vector<bool> open; // stack of open conditionals: true if the HILAPP-only branch
+    size_t pos = 0;
+    while (pos < end && pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos)
+            eol = text.size();
+        std::string line = trim(text.substr(pos, eol - pos));
+        pos = eol + 1;
+        if (line.empty() || line[0] != '#')
+            continue;
+        std::string d = trim(line.substr(1));
+        if (starts(d, "ifdef")) {
+            std::string m = trim(d.substr(5));
+            open.push_back(m == "HILAPP" || starts(m, "HILAPP ") || starts(m, "HILAPP/"));
+        } else if (starts(d, "ifndef")) {
+            open.push_back(false);
+        } else if (starts(d, "if")) {
+            std::string c = trim(d.substr(2));
+            bool h = (starts(c, "defined(HILAPP)") || starts(c, "defined HILAPP")) &&
+                     c.find("||") == std::string::npos;
+            open.push_back(h);
+        } else if (starts(d, "else") || starts(d, "elif")) {
+            if (!open.empty())
+                open.back() = false;
+        } else if (starts(d, "endif")) {
+            if (!open.empty())
+                open.pop_back();
+        }
+    }
+    for (bool b : open)
+        if (b)
+            return true;
+    return false;
+}
+
+/// Namespaces enclosing declaration D, outermost first.  If lexical, the namespaces where
+/// D is written: e.g. "template <> struct hila::X<int> {..};" written in the global scope
+/// is semantically in hila but lexically in the global scope
+static std::vector<const NamespaceDecl *> enclosing_namespaces(const Decl *D,
+                                                               bool lexical = false) {
     std::vector<const NamespaceDecl *> ns;
-    for (const DeclContext *DC = D->getDeclContext(); DC != nullptr; DC = DC->getParent()) {
+    for (const DeclContext *DC = lexical ? D->getLexicalDeclContext() : D->getDeclContext();
+         DC != nullptr; DC = lexical ? DC->getLexicalParent() : DC->getParent()) {
         if (auto *NSD = dyn_cast<NamespaceDecl>(DC))
             ns.insert(ns.begin(), NSD);
     }
@@ -3100,8 +4001,14 @@ TopLevelVisitor::spec_insertion_point(std::string &pre, std::string &post,
             }
 
             // now parent is the outermost class or function, insertion after the end of
-            // it
-            sl = parent->getEndLoc();
+            // it.  For a class template specialization use the definition of the template:
+            // the source range of the specialization can come from a declaration without
+            // body (e.g. a forward declaration, if the specialization is first named in a
+            // template defined before the class)
+            const CXXRecordDecl *pdef = parent;
+            if (const CXXRecordDecl *pattern = parent->getTemplateInstantiationPattern())
+                pdef = pattern;
+            sl = pdef->getEndLoc();
 
             // skip end chars of definition - sl points to }
             bool error = true;
@@ -3124,7 +4031,8 @@ TopLevelVisitor::spec_insertion_point(std::string &pre, std::string &post,
             if (error) {
 
                 llvm::errs() << "hilapp internal error: confusion in finding end loc of class\n";
-                llvm::errs() << " on " << sl.printToString(srcMgr) << '\n';
+                llvm::errs() << " on " << sl.printToString(srcMgr) << " for function "
+                             << f->getQualifiedNameAsString() << '\n';
                 exit(1);
             }
 
@@ -3164,9 +4072,18 @@ TopLevelVisitor::spec_insertion_point(std::string &pre, std::string &post,
         ip = sl;
     }
 
-    // Check if the
+    // Check if the template argument types are declared after the insertion point.
+    // Not for templates which are seen only by hilapp (inside #ifdef HILAPP, e.g.
+    // ensure_unary_minus_is_loop_function()): their specializations must stay in the
+    // #ifdef HILAPP block, which is removed from the compiled code
+    const FunctionDecl *pattern = f->getTemplateInstantiationPattern();
+    if (pattern == nullptr)
+        pattern = f;
+    const bool hilapp_only = is_in_hilapp_only_block(pattern->getBeginLoc(), srcMgr);
 
     for (const TemplateArgument *tap : typeargs) {
+        if (hilapp_only)
+            break;
         // llvm::errs() << " - Checking tp type " << tap->getAsType().getAsString() <<
         // '\n';
         const Type *tp = tap->getAsType().getTypePtrOrNull();
@@ -3183,6 +4100,22 @@ TopLevelVisitor::spec_insertion_point(std::string &pre, std::string &post,
                 moved_after = rd;
             }
         }
+        if (tp) {
+            // The default boundary condition of Field<type> may be given later by an
+            // explicit specialization of hila::default_boundary_condition<type>.  Move the
+            // insertion point after it.  If the type is Field<T, BC>, check also T.
+            QualType qt = tap->getAsType();
+            std::vector<QualType> check = {qt};
+            if (auto *fspec = field_specialization(qt))
+                check.push_back(fspec->getTemplateArgs().get(0).getAsType());
+            for (QualType ct : check) {
+                if (const RecordDecl *bcs =
+                        default_bc_specialization_after(ct, ip, Context, srcMgr)) {
+                    ip = getRangeWithSemicolon(bcs->getSourceRange()).getEnd().getLocWithOffset(1);
+                    moved_after = bcs;
+                }
+            }
+        }
     }
     // skip to end of line -- is fine here.  If moved after a type, the next line may be
     // another declaration (or end of namespace), insert right after the type instead
@@ -3194,7 +4127,8 @@ TopLevelVisitor::spec_insertion_point(std::string &pre, std::string &post,
         // insertion point is in the namespace of the type.  Close the namespaces of the type
         // down to the common ones, open those of the function, and reverse after the
         // specialization.
-        auto ns_ip = enclosing_namespaces(moved_after);
+        // the namespaces open at the insertion point: lexical
+        auto ns_ip = enclosing_namespaces(moved_after, true);
         auto ns_f = enclosing_namespaces(f->getCanonicalDecl());
         size_t common = 0;
         while (common < ns_ip.size() && common < ns_f.size() &&
@@ -3285,7 +4219,7 @@ void TopLevelVisitor::make_mapping_lists(const TemplateParameterList *tpl,
             *argset += ", ";
         switch (tal.get(i).getKind()) {
         case TemplateArgument::ArgKind::Type:
-            arg.push_back(tal.get(i).getAsType().getAsString(PP));
+            arg.push_back(tal.get(i).getAsType().getAsString(PP_full));
             par.push_back(tpl->getParam(i)->getNameAsString());
             if (argset)
                 *argset += arg.back();       // write just added arg
@@ -3299,6 +4233,11 @@ void TopLevelVisitor::make_mapping_lists(const TemplateParameterList *tpl,
 #else
             arg.push_back(llvm::toString(tal.get(i).getAsIntegral(), 10));
 #endif
+            // enum-valued argument (e.g. Direction): an int does not match the template
+            // parameter, cast it
+            if (tal.get(i).getIntegralType()->isEnumeralType())
+                arg.back() =
+                    "(" + tal.get(i).getIntegralType().getAsString(PP_full) + ")" + arg.back();
 
             par.push_back(tpl->getParam(i)->getNameAsString());
             if (argset)
@@ -3417,8 +4356,7 @@ bool TopLevelVisitor::collect_axis_offset_terms(Expr *e, int sign, bool &has_X,
 
 /// Parse X + k*dir, where all Direction expressions are identical.  dirE gets the
 /// Direction expr, k the multiplier (can be negative), atoms all Direction subexpressions
-bool TopLevelVisitor::parse_axis_offset(Expr *e, Expr *&dirE, int &k,
-                                        std::vector<Expr *> &atoms) {
+bool TopLevelVisitor::parse_axis_offset(Expr *e, Expr *&dirE, int &k, std::vector<Expr *> &atoms) {
     bool has_X = false;
     std::vector<std::pair<int, Expr *>> terms;
     if (!collect_axis_offset_terms(e, 1, has_X, terms) || !has_X || terms.size() == 0)
@@ -3439,7 +4377,9 @@ bool TopLevelVisitor::parse_axis_offset(Expr *e, Expr *&dirE, int &k,
 /// Direction string of a deep halo ref.  in_loop: use names mapped in the loop buffer
 std::string TopLevelVisitor::deep_dir_string(const dir_ptr &d, srcBuf &loopBuf, bool in_loop) {
     std::string s;
-    if (in_loop)
+    if (d.deep_dirExpr == nullptr)
+        s = d.deep_dir_str; // constant direction from a field function
+    else if (in_loop)
         s = loopBuf.get(d.deep_dirExpr->getSourceRange());
     else
         s = get_stmt_str(d.deep_dirExpr);
@@ -3454,8 +4394,10 @@ void TopLevelVisitor::generate_deep_gathers(std::stringstream &code) {
     for (field_info &l : field_info_list)
         for (dir_ptr &d : l.dir_list)
             if (d.deep_k > 0)
-                code << l.new_name << ".gather_depth(" << deep_dir_string(d, dummy, false)
-                     << ", " << d.deep_k << ");\n";
+                // a field with a loop local index has a Field variable for each field it can be
+                for (const std::string &name : l.outside_loop_names())
+                    code << name << ".gather_depth(" << deep_dir_string(d, dummy, false) << ", "
+                         << d.deep_k << ");\n";
 }
 
 bool TopLevelVisitor::has_deep_refs() {

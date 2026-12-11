@@ -17,7 +17,9 @@
 #include "plumbing/defs.h"
 #include "plumbing/coordinates.h"
 #include "plumbing/lattice.h"
+#include "plumbing/boundary_condition.h"
 #include "plumbing/field_storage.h"
+#include "plumbing/io_flags.h"
 
 #include "plumbing/backend_vector/vector_types.h"
 
@@ -37,10 +39,12 @@
 // This is a marker for hilapp -- will be removed by it
 #define onsites(p) for (Parity par_dummy__(p); par_dummy__ == EVEN; par_dummy__ = ODD)
 
-template <typename T>
+/// Field<T, BC>: BC is the boundary condition type, see boundary_condition.h.
+/// By default it is the default b.c. of the element type T (usually hila::periodic)
+template <typename T, typename BC = hila::default_boundary_condition_t<T>>
 class Field;
 
-template <typename T>
+template <typename T, typename BC>
 void ensure_field_operators_exist();
 
 #include "plumbing/ensure_loop_functions.h"
@@ -68,7 +72,7 @@ void ensure_field_operators_exist();
  *
  * @tparam T Field content type
  */
-template <typename T>
+template <typename T, typename BC>
 class Field {
 
   public:
@@ -100,7 +104,6 @@ class Field {
         // neighbour pointers - because of boundary conditions, can be different for
         // diff. fields
         const unsigned *RESTRICT neighbours[NDIRS];
-        hila::bc boundary_condition[NDIRS];
 
         MPI_Request receive_request[3][NDIRS];
         MPI_Request send_request[3][NDIRS];
@@ -110,11 +113,20 @@ class Field {
 #endif
         T *send_buffer[NDIRS];
 
+#if defined(GPU_SHMEM)
+        // Halo completion signalling, replacing the global barrier.  One monotonic
+        // counter per (direction, parity) slot = (int)d * 3 + parity_idx(p).
+        static constexpr int comm_signal_slots = NDIRS * 3;
+        uint64_t *comm_signal = nullptr;             // symmetric heap, zeroed
+        uint64_t signal_expected[comm_signal_slots]; // host, monotonic
+        uint64_t *get_signal_buffer();               // lazy symmetric alloc + zero
+#endif
+
 #if HALO_DEPTH > 1
         // deep halo gathers (layers 0..depth-1, always ALL parity), see start_gather_depth()
         gather_status_t deep_status[NDIRS];
-        int deep_depth[NDIRS];       // depth of the started or done gather
-        unsigned deep_n[2][NDIRS];   // number of elements in layer 0 / deeper layers message
+        int deep_depth[NDIRS];     // depth of the started or done gather
+        unsigned deep_n[2][NDIRS]; // number of elements in layer 0 / deeper layers message
         MPI_Request deep_receive_request[2][NDIRS];
         MPI_Request deep_send_request[2][NDIRS];
         T *deep_send_buffer[NDIRS];
@@ -125,7 +137,7 @@ class Field {
 
 #ifdef FIELD_SHIFT_BUFFERING
         struct shift_buffer_struct {
-            Field<T> f;
+            Field<T, BC> f;
             CoordinateVector offset;
             Parity par;
         };
@@ -157,12 +169,11 @@ class Field {
 #endif
             }
 
-#ifdef SPECIAL_BOUNDARY_CONDITIONS
-            foralldir (dir) {
-                boundary_condition[dir] = hila::bc::PERIODIC;
-                boundary_condition[-dir] = hila::bc::PERIODIC;
+            // non-periodic b.c. are applied when the neighbour values are read
+            // (hila::bc_nb_value), the neighbour arrays are the same for all fields
+            if constexpr (!BC::is_periodic) {
+                mylattice.ptr()->setup_bc_edge();
             }
-#endif
 
 #ifdef VECTORIZED
             if constexpr (hila::is_vectorizable_type<T>::value) {
@@ -210,6 +221,11 @@ class Field {
 #endif
 #endif
             }
+#if defined(GPU_SHMEM)
+            comm_signal = nullptr;
+            for (int i = 0; i < comm_signal_slots; i++)
+                signal_expected[i] = 0;
+#endif
         }
 
         /**
@@ -242,6 +258,10 @@ class Field {
 #endif
 #endif
             }
+#if defined(GPU_SHMEM)
+            // not freed -- see field_storage<T>::free_mpi_buffer()
+            comm_signal = nullptr;
+#endif
         }
 
         /**
@@ -363,6 +383,22 @@ class Field {
                   "Field expects only pod-type elements (plain data): default "
                   "constructor, copy and delete");
 
+    static_assert(hila::is_field_type<T>::value,
+                  "Types used in Field<> must define \"base_type\" and \"argument_type\", usually:\n"
+                  "    using base_type = hila::arithmetic_type<T>;\n"
+                  "    using argument_type = T;\n");
+
+    static_assert(BC::is_periodic || hila::has_unary_minus<T>::value,
+                  "antiperiodic boundary conditions possible only for types which implement "
+                  "unary minus (-) -operator and are not unsigned");
+#ifdef VECTORIZED
+    // the neighbour permutations of the vectorized layout do not implement non-periodic
+    // b.c. (wrong results also with the earlier runtime set_boundary_condition())
+    static_assert(BC::is_periodic || !hila::is_vectorizable_type<T>::value,
+                  "non-periodic boundary conditions are not implemented for vectorizable "
+                  "types in vectorized (AVX) builds");
+#endif
+
   public:
     /**
      * @brief Field::fs holds all of the field content in Field::field_struct.
@@ -406,12 +442,9 @@ class Field {
     Field() {
 
         // put here some implementation checks for field vars
-#ifdef VECTORIZED
-        static_assert(sizeof(hila::arithmetic_type<T>) == 4 ||
-                          sizeof(hila::arithmetic_type<T>) == 8,
-                      "In vectorized arch (e.g. AVX2), only 4 or 8 byte (32 or 64 bit) numbers for "
-                      "Field<> implemented, sorry!");
-#endif
+        // In vectorized archs (AVX2, AVX512) Fields of other than 4 or 8 byte (32 or 64 bit)
+        // numbers are not vectorizable: they use the scalar layout, and the site loops
+        // accessing them are not vectorized
 #if defined(CUDA) || defined(HIP)
         static_assert(!std::is_same<hila::arithmetic_type<T>, long double>::value,
                       "Type 'long double' numbers in Field<> not supported by cuda/hip");
@@ -440,11 +473,22 @@ class Field {
     /**
      * @internal
      * @brief Copy constructor form Field of type A to field of type F if the conversion is defined
+     * @details Implicit only if the boundary conditions are the same; conversion between
+     * different boundary conditions must be explicit: Field<T, BC> f(g);
      * @tparam A
      * @param other
      */
     template <typename A, std::enable_if_t<std::is_convertible<A, T>::value, int> = 0>
-    Field(const Field<A> &other) : Field() {
+    Field(const Field<A, BC> &other) : Field() {
+        assert(other.is_initialized(ALL) && "Initializer Field value not set");
+
+        (*this)[ALL] = other[X];
+    }
+
+    template <
+        typename A, typename B,
+        std::enable_if_t<std::is_convertible<A, T>::value && !std::is_same<B, BC>::value, int> = 0>
+    explicit Field(const Field<A, B> &other) : Field() {
         assert(other.is_initialized(ALL) && "Initializer Field value not set");
 
         (*this)[ALL] = other[X];
@@ -491,7 +535,7 @@ class Field {
         // Because destructor is instantiated for all fields,
         // use this to put in a hook for generating call to this function
         // in preprocessing stage
-        ensure_field_operators_exist<T>();
+        ensure_field_operators_exist<T, BC>();
 #endif
     }
 
@@ -533,7 +577,7 @@ class Field {
         }
     }
 
-    void copy_from(const Field<T> &f) {
+    void copy_from(const Field<T, BC> &f) {
         check_alloc();
 
         fs->payload.copy_field(lattice, f.fs->payload);
@@ -544,7 +588,7 @@ class Field {
      * @brief elementary field copy op
      */
 
-    void copy(const Field<T> &f, Parity par = ALL) {
+    void copy(const Field<T, BC> &f, Parity par = ALL) {
         (*this)[par] = f[X];
     }
 
@@ -552,7 +596,7 @@ class Field {
      * @brief Copy field from neighbours
      */
 
-    void shift_from(const Field<T> &f, Direction d, Parity par = ALL) {
+    void shift_from(const Field<T, BC> &f, Direction d, Parity par = ALL) {
         (*this)[par] = f[X + d];
     }
 
@@ -647,7 +691,7 @@ class Field {
 
     void will_change() {
         if (fs->refcount > 1) {
-            Field<T> tmp{*this}; // this just sets the reference (increase refcount)
+            Field<T, BC> tmp{*this}; // this just sets the reference (increase refcount)
             clear();             // reset ref
             allocate();
             copy(tmp);
@@ -746,102 +790,44 @@ class Field {
 
     /**
      * @internal
-     * @brief function boundary_need_to_communicate(dir) returns false if there's special B.C. which
-     * does not need comms here, otherwise true
+     * @brief boundary_need_to_communicate(dir) returns false if the halo to direction dir is not
+     * needed.  Now always true: the halo contains the plain neighbour values for all b.c.s,
+     * the b.c. is applied when the values are read.  A hook for b.c.s which do not read the
+     * neighbours across the boundary (e.g. Dirichlet)
      */
     bool boundary_need_to_communicate(const Direction dir) const {
-#ifdef SPECIAL_BOUNDARY_CONDITIONS
-
-        return hila::bc_need_communication(fs->boundary_condition[dir]) ||
-               !fs->mylattice->mynode.is_on_edge(dir);
-#else
         return true;
-#endif
     }
 
+    /// The boundary condition type of the Field
+    using boundary_condition_type = BC;
 
     /**
-     * @brief Set the boundary condition in a given Direction (periodic or antiperiodic)
-     * @param dir Direction of boundary condition
-     * @param bc Field boundary condition
+     * @brief Get the boundary condition of the Field to direction dir
+     * @details The boundary condition is a compile-time property of the Field type,
+     * Field<T, BC>; see boundary_condition.h
      */
-    void set_boundary_condition(Direction dir, hila::bc bc) {
-
-#ifdef SPECIAL_BOUNDARY_CONDITIONS
-
-
-#ifdef HILAPP
-        // this section is just to generate loop function calls for unary-.  Will removed by hilapp
-        // from final code.  If type T does not have -, give error
-
-        static_assert(hila::has_unary_minus<T>::value,
-                      "BC possible only for types which implement unary "
-                      "minus (-) -operator and are not unsigned");
-
-        ensure_unary_minus_is_loop_function<T>();
-#endif
-
-        // TODO: This works as intended only for periodic/antiperiodic b.c.
-        check_alloc();
-        will_change();
-
-        lattice_struct *mylat = fs->mylattice.ptr();
-        fs->boundary_condition[dir] = bc;
-        fs->boundary_condition[-dir] = bc;
-#if !defined(CUDA) && !defined(HIP)
-        fs->neighbours[dir] = mylat->get_neighbour_array(dir, bc);
-        fs->neighbours[-dir] = mylat->get_neighbour_array(-dir, bc);
-#else
-        if (bc == hila::bc::PERIODIC) {
-            fs->payload.neighbours[dir] = mylat->backend_lattice->d_neighb[dir];
-            fs->payload.neighbours[-dir] = mylat->backend_lattice->d_neighb[-dir];
-        } else {
-            fs->payload.neighbours[dir] = mylat->backend_lattice->d_neighb_special[dir];
-            fs->payload.neighbours[-dir] = mylat->backend_lattice->d_neighb_special[-dir];
-        }
-#endif
-
-        // Make sure boundaries get refreshed
-        mark_changed(ALL);
-#else
-        assert(bc == hila::bc::PERIODIC &&
-               "Only periodic bondary conditions when SPECIAL_BOUNDARY_CONDITIONS is undefined");
-#endif
+    static constexpr hila::bc get_boundary_condition(Direction dir) {
+        return BC::kind(dir);
     }
 
-    /**
-     * @brief Get the boundary condition of the Field
-     * @param dir Boundary condition in certain direction
-     * @return hila::bc The boundary condition of the Field
-     */
-    hila::bc get_boundary_condition(Direction dir) const {
-#ifdef SPECIAL_BOUNDARY_CONDITIONS
-        return fs->boundary_condition[dir];
-#else
-        return hila::bc::PERIODIC;
-#endif
+    void print_boundary_condition() const {
+        hila::out0 << " ( " << BC::name() << " )\n";
     }
 
-    void print_boundary_condition() {
-        check_alloc();
-        hila::out0 << " ( ";
-        for (int dir = 0; dir < NDIRS; dir++) {
-            hila::out0 << (int)fs->boundary_condition[dir] << " ";
-        }
-        hila::out0 << ")\n";
+    /// set_boundary_condition() and copy_boundary_condition() are removed: the boundary
+    /// condition is the template argument BC of Field<T, BC>
+    template <typename... A>
+    void set_boundary_condition(A &&...) {
+        static_assert(hila::bc_detail::always_false<A...>,
+                      "Field::set_boundary_condition() is removed: the boundary condition is "
+                      "now part of the Field type, e.g. Field<T, hila::antiperiodic<e_t>>");
     }
-
-    /**
-     * @brief Copy the boundary condition from another field
-     *
-     * @tparam A the type of the field which we are copying from
-     * @param rhs the ohter Field
-     */
-    template <typename A>
-    void copy_boundary_condition(const Field<A> &rhs) {
-        foralldir (dir) {
-            set_boundary_condition(dir, rhs.get_boundary_condition(dir));
-        }
+    template <typename... A>
+    void copy_boundary_condition(A &&...) {
+        static_assert(hila::bc_detail::always_false<A...>,
+                      "Field::copy_boundary_condition() is removed: the boundary condition is "
+                      "now part of the Field type, e.g. Field<T, hila::antiperiodic<e_t>>");
     }
 
     // Overloading []
@@ -884,8 +870,50 @@ class Field {
         return fs->template get_vector<vecT>(i);
     }
     inline auto get_value_at_nb_site(Direction d, unsigned i) const {
-        return fs->get_element(fs->vector_lattice->site_neighbour(d, i));
+        if constexpr (hila::is_vectorizable_type<T>::value)
+            return fs->get_element(fs->vector_lattice->site_neighbour(d, i));
+        else
+            // non-vectorizable types use the scalar layout
+            return fs->get_element(fs->neighbours[d][i]);
     }
+#endif
+
+#if !defined(CUDA) && !defined(HIP)
+    /**
+     * @brief Get the element at the neighbour of site i to direction d.  Used in
+     * hilapp-generated field functions, f[X+d] inside a function called from a site loop.
+     * Works in all CPU layouts, but is not as fast as the neighbour access in loops.
+     */
+    inline auto get_value_at_nb(Direction d, unsigned i) const {
+#if defined(VECTORIZED)
+        // vectorized types use the neighbours of the vectorized layout
+        if constexpr (hila::is_vectorizable_type<T>::value)
+            return get_value_at_nb_site(d, i);
+        else
+            return nb_value_bc(fs->get_element(fs->neighbours[d][i]), d, i);
+#elif defined(LAYOUT_ON_THE_FLY)
+        const unsigned *nb = fs->neighbours[d];
+        return nb_value_bc(fs->get_element(nb != nullptr ? nb[i] : lattice.ref().neighbour(i, d)),
+                           d, i);
+#else
+        return nb_value_bc(fs->get_element(fs->neighbours[d][i]), d, i);
+#endif
+    }
+
+  private:
+    /// apply the b.c. to the value v of the neighbour of site i to direction d
+    template <typename V>
+    inline V nb_value_bc(const V &v, Direction d, unsigned i) const {
+        if constexpr (BC::is_periodic) {
+            return v;
+        } else {
+            const int dim = hila::bc_dim(d);
+            return hila::bc_nb_value<BC>(v, d, 1, fs->mylattice->coordinate(i, (Direction)dim),
+                                         fs->mylattice->l_size[dim]);
+        }
+    }
+
+  public:
 #endif
 
 #ifndef VECTORIZED
@@ -935,9 +963,9 @@ class Field {
      * \endcode
      *
      * @param rhs
-     * @return Field<T>& Assigned field
+     * @return Field<T, BC>& Assigned field
      */
-    Field<T> &operator=(const Field<T> &rhs) {
+    Field<T, BC> &operator=(const Field<T, BC> &rhs) {
 
 #if !defined(FIELD_COPY_ON_WRITE)
 
@@ -976,12 +1004,12 @@ class Field {
      *
      * @tparam A Type of element to be assigned
      * @param rhs Field to assign from
-     * @return Field<T>& Assigned field
+     * @return Field<T, BC>& Assigned field
      */
-    template <typename A,
+    template <typename A, typename B,
               std::enable_if_t<
                   hila::is_assignable<T &, A>::value || std::is_convertible<A, T>::value, int> = 0>
-    Field<T> &operator=(const Field<A> &rhs) {
+    Field<T, BC> &operator=(const Field<A, B> &rhs) {
         (*this)[ALL] = rhs[X];
         return *this;
     }
@@ -992,12 +1020,12 @@ class Field {
      *
      * @tparam A Type of element to be assigned
      * @param d element to assign to Field
-     * @return Field<T>& Assigned Field
+     * @return Field<T, BC>& Assigned Field
      */
     template <typename A,
               std::enable_if_t<
                   hila::is_assignable<T &, A>::value || std::is_convertible<A, T>::value, int> = 0>
-    Field<T> &operator=(const A &d) {
+    Field<T, BC> &operator=(const A &d) {
         (*this)[ALL] = d;
         return *this;
     }
@@ -1007,9 +1035,9 @@ class Field {
      * @brief assignment of 0 - nullptr, zero field
      *
      * @param z nullptr
-     * @return Field<T>& Zero Field
+     * @return Field<T, BC>& Zero Field
      */
-    Field<T> &operator=(const std::nullptr_t &z) {
+    Field<T, BC> &operator=(const std::nullptr_t &z) {
         (*this)[ALL] = 0;
         return *this;
     }
@@ -1018,9 +1046,9 @@ class Field {
      * @brief Move Assignment
      *
      * @param rhs
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
-    Field<T> &operator=(Field<T> &&rhs) noexcept {
+    Field<T, BC> &operator=(Field<T, BC> &&rhs) noexcept {
         if (this != &rhs) {
             assert((fs == nullptr || (rhs.fs->mylattice.ptr() == fs->mylattice.ptr())) &&
                    "Field = Field assignment possible only if fields belong to the same lattice");
@@ -1055,11 +1083,11 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Field to sum
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
-    template <typename A,
+    template <typename A, typename B,
               std::enable_if_t<std::is_convertible<hila::type_plus<T, A>, T>::value, int> = 0>
-    Field<T> &operator+=(const Field<A> &rhs) {
+    Field<T, BC> &operator+=(const Field<A, B> &rhs) {
         (*this)[ALL] += rhs[X];
         return *this;
     }
@@ -1088,11 +1116,11 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Field to subtract
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
-    template <typename A,
+    template <typename A, typename B,
               std::enable_if_t<std::is_convertible<hila::type_minus<T, A>, T>::value, int> = 0>
-    Field<T> &operator-=(const Field<A> &rhs) {
+    Field<T, BC> &operator-=(const Field<A, B> &rhs) {
         (*this)[ALL] -= rhs[X];
         return *this;
     }
@@ -1121,11 +1149,11 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Field to compute product with
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
-    template <typename A,
+    template <typename A, typename B,
               std::enable_if_t<std::is_convertible<hila::type_mul<T, A>, T>::value, int> = 0>
-    Field<T> &operator*=(const Field<A> &rhs) {
+    Field<T, BC> &operator*=(const Field<A, B> &rhs) {
         (*this)[ALL] *= rhs[X];
         return *this;
     }
@@ -1154,11 +1182,11 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Field to divide with
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
-    template <typename A,
+    template <typename A, typename B,
               std::enable_if_t<std::is_convertible<hila::type_div<T, A>, T>::value, int> = 0>
-    Field<T> &operator/=(const Field<A> &rhs) {
+    Field<T, BC> &operator/=(const Field<A, B> &rhs) {
         (*this)[ALL] /= rhs[X];
         return *this;
     }
@@ -1169,12 +1197,12 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Element to sum
-     * @return Field<T>&
+     * @return Field<T, BC>&
 
      */
     template <typename A,
               std::enable_if_t<std::is_convertible<hila::type_plus<T, A>, T>::value, int> = 0>
-    Field<T> &operator+=(const A &rhs) {
+    Field<T, BC> &operator+=(const A &rhs) {
         (*this)[ALL] += rhs;
         return *this;
     }
@@ -1185,11 +1213,11 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Element to subtract
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
     template <typename A,
               std::enable_if_t<std::is_convertible<hila::type_minus<T, A>, T>::value, int> = 0>
-    Field<T> &operator-=(const A &rhs) {
+    Field<T, BC> &operator-=(const A &rhs) {
         (*this)[ALL] -= rhs;
         return *this;
     }
@@ -1200,11 +1228,11 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Element to multiply with
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
     template <typename A,
               std::enable_if_t<std::is_convertible<hila::type_mul<T, A>, T>::value, int> = 0>
-    Field<T> &operator*=(const A &rhs) {
+    Field<T, BC> &operator*=(const A &rhs) {
         (*this)[ALL] *= rhs;
         return *this;
     }
@@ -1215,11 +1243,11 @@ class Field {
      *
      * @tparam A Type of r.h.s element
      * @param rhs Element to divide with
-     * @return Field<T>&
+     * @return Field<T, BC>&
      */
     template <typename A,
               std::enable_if_t<std::is_convertible<hila::type_div<T, A>, T>::value, int> = 0>
-    Field<T> &operator/=(const A &rhs) {
+    Field<T, BC> &operator/=(const A &rhs) {
         (*this)[ALL] /= rhs;
         return *this;
     }
@@ -1264,7 +1292,7 @@ class Field {
      * @param rhs Second (right) Field
      * @return Field<hila::type_plus<A, B>> Summed Field
      */
-    Field<T> operator+() const {
+    Field<T, BC> operator+() const {
         return *this;
     }
 
@@ -1308,8 +1336,8 @@ class Field {
      * @param rhs Second (right) Field
      * @return Field<hila::type_plus<A, B>> Subtracted Field
      */
-    Field<T> operator-() const {
-        Field<T> f;
+    Field<T, BC> operator-() const {
+        Field<T, BC> f;
         f[ALL] = -(*this)[X];
         return f;
     }
@@ -1322,16 +1350,18 @@ class Field {
      * @return true
      * @return false
      */
-    template <typename S>
-    bool operator==(const Field<S> &rhs) const {
+    template <typename S, typename B>
+    bool operator==(const Field<S, B> &rhs) const {
         double s = 0;
+        // novector: the comparison of vectorized elements gives a vector of booleans
+#pragma hila novector
         onsites (ALL)
             s += !((*this)[X] == rhs[X]);
         return (s == 0);
     }
 
-    template <typename S>
-    bool operator!=(const Field<S> &rhs) const {
+    template <typename S, typename B>
+    bool operator!=(const Field<S, B> &rhs) const {
         return !(*this == rhs);
     }
 
@@ -1371,10 +1401,10 @@ class Field {
     /**
      * @brief Returns field with all elements conjugated depending how conjugate is defined for type
      *
-     * @return Field<T>
+     * @return Field<T, BC>
      */
-    Field<T> conj() const {
-        Field<T> f;
+    Field<T, BC> conj() const {
+        Field<T, BC> f;
         f[ALL] = ::conj((*this)[X]);
         return f;
     }
@@ -1383,11 +1413,11 @@ class Field {
      * @brief Returns dagger or Hermitian conjugate of Field depending on how it is
      * defined for Field type T
      *
-     * @return Field<T>
+     * @return Field<T, BC>
      */
     template <typename R = T, typename A = decltype(::dagger(std::declval<R>()))>
-    Field<A> dagger() const {
-        Field<A> f;
+    Field<A, BC> dagger() const {
+        Field<A, BC> f;
         f[ALL] = ::dagger((*this)[X]);
         return f;
     }
@@ -1397,11 +1427,11 @@ class Field {
      *
      * @tparam R Field current type
      * @tparam A Field real part type
-     * @return Field<A>
+     * @return Field<A, BC>
      */
     template <typename R = T, typename A = decltype(::real(std::declval<R>()))>
-    Field<A> real() const {
-        Field<A> f;
+    Field<A, BC> real() const {
+        Field<A, BC> f;
         f[ALL] = ::real((*this)[X]);
         return f;
     }
@@ -1411,11 +1441,11 @@ class Field {
      *
      * @tparam R Field current type
      * @tparam A Field imaginary part type
-     * @return Field<A>
+     * @return Field<A, BC>
      */
     template <typename R = T, typename A = decltype(::imag(std::declval<R>()))>
-    Field<A> imag() const {
-        Field<A> f;
+    Field<A, BC> imag() const {
+        Field<A, BC> f;
         f[ALL] = ::imag((*this)[X]);
         return f;
     }
@@ -1462,19 +1492,19 @@ class Field {
      * @param v
      * @param par
      * @param r
-     * @return Field<T>& returns a reference to res
+     * @return Field<T, BC>& returns a reference to res
      */
-    Field<T> &shift(const CoordinateVector &v, Field<T> &r, Parity par) const;
+    Field<T, BC> &shift(const CoordinateVector &v, Field<T, BC> &r, Parity par) const;
 
-    Field<T> &shift(const CoordinateVector &v, Field<T> &r) const {
+    Field<T, BC> &shift(const CoordinateVector &v, Field<T, BC> &r) const {
         return shift(v, r, ALL);
     }
 
-    Field<T> shift(const CoordinateVector &v) const;
+    Field<T, BC> shift(const CoordinateVector &v) const;
 
 #ifdef FIELD_SHIFT_BUFFERING
     void buffered_shift_offsets(const CoordinateVector &v, Parity par) const;
-    const Field<T> &do_buffered_shift(const CoordinateVector &v, Parity par) const;
+    const Field<T, BC> &do_buffered_shift(const CoordinateVector &v, Parity par) const;
     void clear_buffered_shifts() const;
 #endif
 
@@ -1671,24 +1701,27 @@ class Field {
 
 
     // Fourier transform declaration
-    Field<T> FFT(fft_direction fdir = fft_direction::forward) const;
-    Field<T> FFT(const CoordinateVector &dirs, fft_direction fdir = fft_direction::forward) const;
+    Field<T, BC> FFT(fft_direction fdir = fft_direction::forward) const;
+    Field<T, BC> FFT(const CoordinateVector &dirs,
+                     fft_direction fdir = fft_direction::forward) const;
 
     // real Fourier transform of real fields, see FFT_real_field() in fft.h
-    Field<T> FFT_real(fft_direction fdir = fft_direction::forward) const;
-    Field<T> FFT_real(const CoordinateVector &dirs,
-                      fft_direction fdir = fft_direction::forward) const;
+    Field<T, BC> FFT_real(fft_direction fdir = fft_direction::forward) const;
+    Field<T, BC> FFT_real(const CoordinateVector &dirs,
+                          fft_direction fdir = fft_direction::forward) const;
 
-    Field<Complex<hila::arithmetic_type<T>>>
+    // explicit hila::periodic: the default b.c. would need Complex<arithmetic_type<T>> to be
+    // a valid type for all T
+    Field<Complex<hila::arithmetic_type<T>>, hila::periodic>
     FFT_real_to_complex(fft_direction fdir = fft_direction::forward) const;
-    Field<hila::arithmetic_type<T>>
+    Field<hila::arithmetic_type<T>, hila::periodic>
     FFT_complex_to_real(fft_direction fdir = fft_direction::forward) const;
 
 
     // Reflect the field along all or 1 coordinate
-    Field<T> reflect() const;
-    Field<T> reflect(Direction dir) const;
-    Field<T> reflect(const CoordinateVector &dirs) const;
+    Field<T, BC> reflect() const;
+    Field<T, BC> reflect(Direction dir) const;
+    Field<T, BC> reflect(const CoordinateVector &dirs) const;
 
     // Writes the Field to disk
     void write(std::ofstream &outputfile, bool binary = true, int precision = 8) const;
@@ -1696,9 +1729,47 @@ class Field {
     void write(std::FILE *outputfile, int precision = 8) const;
     void write(const std::string &filename, bool binary = true, int precision = 8) const;
 
+    /**
+     * @brief Write the Field to a file, format given by flags.
+     * @details Flags (combine with |):
+     *  - hila::io::ascii: one site per line, x running fastest; `precision` digits
+     *  - hila::io::binary: raw binary in lexicographic order (x fastest), as write(filename)
+     *  - hila::io::hdf5: HDF5 file with dataset "data", see hila::hdf5_file
+     *  - hila::io::vtk: HDF5 in VTKHDF format for ParaView (point data array "data"), at
+     *    most 3 dimensions: for NDIM = 4 use write_slice(), write_subvolume() or
+     *    write_projection()
+     *  - hila::io::to_float: floating point numbers in single precision (binary, hdf5, vtk)
+     *
+     * If no format flag is given, files ending with .h5, .hdf5 or .hdf are written in HDF5,
+     * .vtkhdf in VTKHDF, others in binary.  For several datasets or attributes in one HDF5
+     * file use hila::hdf5_file directly.  Example: `f.write("phi.h5", hila::io::to_float);`
+     */
+    void write(const std::string &filename, hila::io::output_flags flags,
+               int precision = 8) const;
+    /// Write to an open stream, flags as above (hila::io::ascii or hila::io::binary)
+    void write(std::ofstream &outputfile, hila::io::output_flags flags, int precision = 8) const;
+
     void read(std::ifstream &inputfile);
     void read(std::ifstream &inputfile, const CoordinateVector &insize);
     void read(const std::string &filename);
+
+    /**
+     * @brief Collective MPI-IO write of the Field to an open MPI file, starting at byte
+     * offset `offset`.  Data is in global lexicographic order (x fastest), identical to
+     * write(std::ofstream &) binary output.  All ranks must call.
+     * @return offset after the written data
+     */
+    MPI_Offset write_mpi(MPI_File fh, MPI_Offset offset,
+                         const std::string &filename = "") const;
+    /**
+     * @brief Collective MPI-IO read from byte offset `offset`.  If insize is given and
+     * differs from the lattice size, the file holds a smaller lattice of size insize, which
+     * is replicated periodically to fill the Field (as in read(std::ifstream &, insize)).
+     * @return offset after the read data
+     */
+    MPI_Offset read_mpi(MPI_File fh, MPI_Offset offset, const std::string &filename = "");
+    MPI_Offset read_mpi(MPI_File fh, MPI_Offset offset, const CoordinateVector &insize,
+                        const std::string &filename = "");
 
     /// @internal
     void write_subvolume_internal(std::ofstream &out, const CoordinateVector &cmin,
@@ -1720,9 +1791,23 @@ class Field {
                          int precision = 6) const;
 
     /**
+     * @brief Write subvolume [cmin, cmax], format given by flags, see write(filename, flags).
+     * @details Binary: numbers of the element fastest, followed by x, y, ... coordinates.
+     * HDF5: dataset "data" with attributes "cmin", "cmax", written in parallel.
+     * Example: `f.write_subvolume("box.h5", cmin, cmax);`
+     * @param Outf is either filename (std::string) or output stream of open file
+     * (std::ofstream; not for HDF5)
+     */
+    template <typename Outf>
+    void write_subvolume(Outf &&output, const CoordinateVector &cmin, const CoordinateVector &cmax,
+                         hila::io::output_flags flags, int precision = 6) const;
+
+    /**
      * @brief write subvolume as a binary file.
      * @details Numbers are ordered so that the internal values are fastest, followed by
      * x,y,etc. coordinates.  Param to_float = true converts double values to float, saving space.
+     * Equivalent to write_subvolume(output, cmin, cmax, hila::io::binary [| hila::io::to_float]),
+     * kept for compatibility.
      */
     template <typename Outf>
     void write_subvolume_binary(Outf &&output, const CoordinateVector &cmin,
@@ -1732,7 +1817,7 @@ class Field {
      * @brief Write subspace (slice) of the original field.
      * @details parameter slice (CoordinateVector) is either
      * a fixed coordinate value >= 0 or negative value, implying that this coordinate is run
-     * through. 
+     * through.
      * For example, slice = {5,2,-1,0}; prints the line along z-axis at (x,y,t) = (5,2,0)
      * @param Outf is either filename (std::string) or output stream of open file
      * (std::ofstream)
@@ -1740,9 +1825,99 @@ class Field {
     template <typename Outf>
     void write_slice(Outf &&output, const CoordinateVector &slice, int precision = 6) const;
 
+    /**
+     * @brief Write slice, format given by flags, see write(filename, flags).
+     * @details HDF5: dataset "data" has only the running directions, attribute "slice".
+     * Otherwise the same as write_subvolume() of the slice.
+     */
+    template <typename Outf>
+    void write_slice(Outf &&output, const CoordinateVector &slice, hila::io::output_flags flags,
+                     int precision = 6) const;
+
+    /// Binary slice, kept for compatibility: write_slice(output, slice, hila::io::binary)
     template <typename Outf>
     void write_slice_binary(Outf &&output, const CoordinateVector &slice,
                             bool to_float = false) const;
+
+    /**
+     * @brief Projection of the field: sum over the directions in `dirs`.
+     * @details The result is an array over the remaining ("kept") directions, ordered so
+     * that the lowest kept direction runs fastest. If all directions are projected the
+     * result has one element, the sum of the field.
+     * The optional range cmin, cmax restricts both the summation range in the projected
+     * directions and the output range in the kept directions.
+     * Memory use: each MPI rank needs only the projection of its own sites, and
+     * rank 0 collects the result. Only rank 0 gets the result unless broadcast == true.
+     *
+     * Example: in 4 dimensions, `auto p = f.get_projection({e_z, e_t});` gives an
+     * array of lattice.size(e_x)*lattice.size(e_y) elements, element (x,y) is at
+     * index x + y*lattice.size(e_x).
+     */
+    std::vector<T> get_projection(const std::vector<Direction> &dirs,
+                                  bool broadcast = false) const;
+    std::vector<T> get_projection(const std::vector<Direction> &dirs, const CoordinateVector &cmin,
+                                  const CoordinateVector &cmax, bool broadcast = false) const;
+
+    /**
+     * @brief Write out the projection (sum over directions `dirs`) of the field.
+     * @details Each element is on one line, ordered so that the lowest kept direction
+     * runs fastest, as in write_subvolume(). See get_projection() for `dirs`, cmin and cmax.
+     * Rank 0 writes the result in slabs, and never holds the whole projection
+     * (unless the highest kept direction is not divided between MPI ranks).
+     * @param Outf is either filename (std::string) or output stream of open file
+     * (std::ofstream)
+     */
+    template <typename Outf>
+    void write_projection(Outf &&output, const std::vector<Direction> &dirs,
+                          int precision = 6) const;
+    template <typename Outf>
+    void write_projection(Outf &&output, const std::vector<Direction> &dirs,
+                          const CoordinateVector &cmin, const CoordinateVector &cmax,
+                          int precision = 6) const;
+
+    /**
+     * @brief Write the projection, format given by flags, see write(filename, flags).
+     * @details HDF5: dataset "data" over the kept directions, attributes
+     * "projected directions", "cmin", "cmax".
+     * Example: `f.write_projection("pz.h5", {e_x, e_y});`
+     */
+    template <typename Outf>
+    void write_projection(Outf &&output, const std::vector<Direction> &dirs,
+                          hila::io::output_flags flags, int precision = 6) const;
+    template <typename Outf>
+    void write_projection(Outf &&output, const std::vector<Direction> &dirs,
+                          const CoordinateVector &cmin, const CoordinateVector &cmax,
+                          hila::io::output_flags flags, int precision = 6) const;
+
+    /**
+     * @brief Write the projection as a binary file, see write_projection().
+     * @details to_float = true converts double values to float.  Equivalent to
+     * write_projection(output, dirs, [cmin, cmax,] hila::io::binary [| hila::io::to_float]),
+     * kept for compatibility.
+     */
+    template <typename Outf>
+    void write_projection_binary(Outf &&output, const std::vector<Direction> &dirs,
+                                 bool to_float = false) const;
+    template <typename Outf>
+    void write_projection_binary(Outf &&output, const std::vector<Direction> &dirs,
+                                 const CoordinateVector &cmin, const CoordinateVector &cmax,
+                                 bool to_float = false) const;
+
+    /// @internal
+    /// Compute the projection and hand it to `output` on rank 0 in consecutive slabs.
+    /// output is called with (const T *data, size_t n).
+    template <typename Func>
+    void projection_internal(const std::vector<Direction> &dirs, const CoordinateVector &cmin,
+                             const CoordinateVector &cmax, Func &&output) const;
+
+    /// @internal
+    void write_projection_internal(std::ofstream &out, const std::vector<Direction> &dirs,
+                                   const CoordinateVector &cmin, const CoordinateVector &cmax,
+                                   int precision, bool binary, bool to_float) const;
+    /// @internal
+    void write_projection_internal(const std::string &filename, const std::vector<Direction> &dirs,
+                                   const CoordinateVector &cmin, const CoordinateVector &cmax,
+                                   int precision, bool binary, bool to_float) const;
 
     /**
      * @brief Sum reduction of Field
@@ -1817,7 +1992,7 @@ class Field {
      * @brief Fill blocked lattice Field from parent lattice Field (see lattice.block())
      *
      * @details
-     * If Field<T> a belongs to original (parent) lattice and Field<T> belongs to blocked
+     * If Field<T, BC> a belongs to original (parent) lattice and Field<T, BC> belongs to blocked
      * lattice, the operation
      * @code{.cpp}
      * b.block_from(a);
@@ -1858,7 +2033,7 @@ class Field {
      * @endcode
      *
      */
-    void block_from(Field<T> &orig);
+    void block_from(Field<T, BC> &orig);
 
 
     /**
@@ -1874,7 +2049,7 @@ class Field {
      *
      * Leaves other sites of the argument Field unmodified.
      */
-    void unblock_to(Field<T> &target) const;
+    void unblock_to(Field<T, BC> &target) const;
 
     /**
      * @brief Return the lattice to which this field instance belongs to.
@@ -1899,9 +2074,10 @@ class Field {
 
 // operator +  (Field + Field) -generic
 
-template <typename A, typename B>
-auto operator+(const Field<A> &lhs, const Field<B> &rhs) -> Field<hila::type_plus<A, B>> {
-    Field<hila::type_plus<A, B>> tmp;
+template <typename A, typename BA, typename B, typename BB>
+auto operator+(const Field<A, BA> &lhs, const Field<B, BB> &rhs)
+    -> Field<hila::type_plus<A, B>, hila::combine_boundary_conditions_t<BA, BB>> {
+    Field<hila::type_plus<A, B>, hila::combine_boundary_conditions_t<BA, BB>> tmp;
     tmp[ALL] = lhs[X] + rhs[X];
     return tmp;
 }
@@ -1909,9 +2085,9 @@ auto operator+(const Field<A> &lhs, const Field<B> &rhs) -> Field<hila::type_plu
 //////////////////////////////
 // operator + (Field + scalar)
 
-template <typename A, typename B>
-auto operator+(const Field<A> &lhs, const B &rhs) -> Field<hila::type_plus<A, B>> {
-    Field<hila::type_plus<A, B>> tmp;
+template <typename A, typename BA, typename B>
+auto operator+(const Field<A, BA> &lhs, const B &rhs) -> Field<hila::type_plus<A, B>, BA> {
+    Field<hila::type_plus<A, B>, BA> tmp;
     tmp[ALL] = lhs[X] + rhs;
     return tmp;
 }
@@ -1919,17 +2095,18 @@ auto operator+(const Field<A> &lhs, const B &rhs) -> Field<hila::type_plus<A, B>
 //////////////////////////////
 /// operator + (scalar + Field)
 
-template <typename A, typename B>
-auto operator+(const A &lhs, const Field<B> &rhs) -> Field<hila::type_plus<A, B>> {
+template <typename A, typename B, typename BB>
+auto operator+(const A &lhs, const Field<B, BB> &rhs) -> Field<hila::type_plus<A, B>, BB> {
     return rhs + lhs;
 }
 
 //////////////////////////////
 // operator - Field - Field -generic
 
-template <typename A, typename B>
-auto operator-(const Field<A> &lhs, const Field<B> &rhs) -> Field<hila::type_minus<A, B>> {
-    Field<hila::type_minus<A, B>> tmp;
+template <typename A, typename BA, typename B, typename BB>
+auto operator-(const Field<A, BA> &lhs, const Field<B, BB> &rhs)
+    -> Field<hila::type_minus<A, B>, hila::combine_boundary_conditions_t<BA, BB>> {
+    Field<hila::type_minus<A, B>, hila::combine_boundary_conditions_t<BA, BB>> tmp;
     tmp[ALL] = lhs[X] - rhs[X];
     return tmp;
 }
@@ -1937,9 +2114,9 @@ auto operator-(const Field<A> &lhs, const Field<B> &rhs) -> Field<hila::type_min
 //////////////////////////////
 /// operator - (Field - scalar)
 
-template <typename A, typename B>
-auto operator-(const Field<A> &lhs, const B &rhs) -> Field<hila::type_minus<A, B>> {
-    Field<hila::type_minus<A, B>> tmp;
+template <typename A, typename BA, typename B>
+auto operator-(const Field<A, BA> &lhs, const B &rhs) -> Field<hila::type_minus<A, B>, BA> {
+    Field<hila::type_minus<A, B>, BA> tmp;
     tmp[ALL] = lhs[X] - rhs;
     return tmp;
 }
@@ -1947,9 +2124,9 @@ auto operator-(const Field<A> &lhs, const B &rhs) -> Field<hila::type_minus<A, B
 //////////////////////////////
 // operator - (scalar - Field)
 
-template <typename A, typename B>
-auto operator-(const A &lhs, const Field<B> &rhs) -> Field<hila::type_minus<A, B>> {
-    Field<hila::type_minus<A, B>> tmp;
+template <typename A, typename B, typename BB>
+auto operator-(const A &lhs, const Field<B, BB> &rhs) -> Field<hila::type_minus<A, B>, BB> {
+    Field<hila::type_minus<A, B>, BB> tmp;
     tmp[ALL] = lhs - rhs[X];
     return tmp;
 }
@@ -1987,9 +2164,10 @@ auto operator-(const A &lhs, const Field<B> &rhs) -> Field<hila::type_minus<A, B
  * @param rhs Second (right) Field
  * @return Field<hila::type_plus<A, B>> Multiplied Field
  */
-template <typename A, typename B>
-auto operator*(const Field<A> &lhs, const Field<B> &rhs) -> Field<hila::type_mul<A, B>> {
-    Field<hila::type_mul<A, B>> tmp;
+template <typename A, typename BA, typename B, typename BB>
+auto operator*(const Field<A, BA> &lhs, const Field<B, BB> &rhs)
+    -> Field<hila::type_mul<A, B>, hila::combine_boundary_conditions_t<BA, BB>> {
+    Field<hila::type_mul<A, B>, hila::combine_boundary_conditions_t<BA, BB>> tmp;
     tmp[ALL] = lhs[X] * rhs[X];
     return tmp;
 }
@@ -1997,9 +2175,9 @@ auto operator*(const Field<A> &lhs, const Field<B> &rhs) -> Field<hila::type_mul
 /////////////////////////////////
 // operator * (scalar * field)
 
-template <typename A, typename B>
-auto operator*(const A &lhs, const Field<B> &rhs) -> Field<hila::type_mul<A, B>> {
-    Field<hila::type_mul<A, B>> tmp;
+template <typename A, typename B, typename BB>
+auto operator*(const A &lhs, const Field<B, BB> &rhs) -> Field<hila::type_mul<A, B>, BB> {
+    Field<hila::type_mul<A, B>, BB> tmp;
     tmp[ALL] = lhs * rhs[X];
     return tmp;
 }
@@ -2007,9 +2185,9 @@ auto operator*(const A &lhs, const Field<B> &rhs) -> Field<hila::type_mul<A, B>>
 /////////////////////////////////
 // operator * (field * scalar)
 
-template <typename A, typename B>
-auto operator*(const Field<A> &lhs, const B &rhs) -> Field<hila::type_mul<A, B>> {
-    Field<hila::type_mul<A, B>> tmp;
+template <typename A, typename BA, typename B>
+auto operator*(const Field<A, BA> &lhs, const B &rhs) -> Field<hila::type_mul<A, B>, BA> {
+    Field<hila::type_mul<A, B>, BA> tmp;
     tmp[ALL] = lhs[X] * rhs;
     return tmp;
 }
@@ -2047,9 +2225,10 @@ auto operator*(const Field<A> &lhs, const B &rhs) -> Field<hila::type_mul<A, B>>
  * @param rhs Second (right) Field
  * @return Field<hila::type_plus<A, B>> Subtracted Field
  */
-template <typename A, typename B>
-auto operator/(const Field<A> &l, const Field<B> &r) -> Field<hila::type_div<A, B>> {
-    Field<hila::type_div<A, B>> tmp;
+template <typename A, typename BA, typename B, typename BB>
+auto operator/(const Field<A, BA> &l, const Field<B, BB> &r)
+    -> Field<hila::type_div<A, B>, hila::combine_boundary_conditions_t<BA, BB>> {
+    Field<hila::type_div<A, B>, hila::combine_boundary_conditions_t<BA, BB>> tmp;
     tmp[ALL] = l[X] / r[X];
     return tmp;
 }
@@ -2057,18 +2236,18 @@ auto operator/(const Field<A> &l, const Field<B> &r) -> Field<hila::type_div<A, 
 
 //////////////////////////////////
 // operator /  (scalar/Field)
-template <typename A, typename B>
-auto operator/(const A &lhs, const Field<B> &rhs) -> Field<hila::type_div<A, B>> {
-    Field<hila::type_div<A, B>> tmp;
+template <typename A, typename B, typename BB>
+auto operator/(const A &lhs, const Field<B, BB> &rhs) -> Field<hila::type_div<A, B>, BB> {
+    Field<hila::type_div<A, B>, BB> tmp;
     tmp[ALL] = lhs / rhs[X];
     return tmp;
 }
 
 //////////////////////////////////
 // operator /  (Field/scalar)
-template <typename A, typename B>
-auto operator/(const Field<A> &lhs, const B &rhs) -> Field<hila::type_div<A, B>> {
-    Field<hila::type_div<A, B>> tmp;
+template <typename A, typename BA, typename B>
+auto operator/(const Field<A, BA> &lhs, const B &rhs) -> Field<hila::type_div<A, B>, BA> {
+    Field<hila::type_div<A, B>, BA> tmp;
     tmp[ALL] = lhs[X] / rhs;
     return tmp;
 }
@@ -2078,8 +2257,8 @@ namespace hila {
 /**
  * @brief Implement hila::swap() for Fields too, equivalent to std::swap()
  */
-template <typename T>
-void swap(Field<T> &A, Field<T> &B) {
+template <typename T, typename BC>
+void swap(Field<T, BC> &A, Field<T, BC> &B) {
     std::swap(A.fs, B.fs);
 }
 } // namespace hila
@@ -2104,9 +2283,9 @@ void swap(Field<T> &A, Field<T> &B) {
 /**
  * @brief Exponential
  */
-template <typename T, typename R = decltype(exp(std::declval<T>()))>
-Field<R> exp(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(exp(std::declval<T>()))>
+Field<R, BC> exp(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = exp(arg[X]);
     }
@@ -2116,9 +2295,9 @@ Field<R> exp(const Field<T> &arg) {
 /**
  * @brief Logarithm
  */
-template <typename T, typename R = decltype(log(std::declval<T>()))>
-Field<R> log(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(log(std::declval<T>()))>
+Field<R, BC> log(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = log(arg[X]);
     }
@@ -2128,9 +2307,9 @@ Field<R> log(const Field<T> &arg) {
 /**
  * @brief Sine
  */
-template <typename T, typename R = decltype(sin(std::declval<T>()))>
-Field<R> sin(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(sin(std::declval<T>()))>
+Field<R, BC> sin(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = sin(arg[X]);
     }
@@ -2140,9 +2319,9 @@ Field<R> sin(const Field<T> &arg) {
 /**
  * @brief Cosine
  */
-template <typename T, typename R = decltype(cos(std::declval<T>()))>
-Field<R> cos(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(cos(std::declval<T>()))>
+Field<R, BC> cos(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = cos(arg[X]);
     }
@@ -2152,9 +2331,9 @@ Field<R> cos(const Field<T> &arg) {
 /**
  * @brief Tangent
  */
-template <typename T, typename R = decltype(tan(std::declval<T>()))>
-Field<R> tan(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(tan(std::declval<T>()))>
+Field<R, BC> tan(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = tan(arg[X]);
     }
@@ -2164,9 +2343,9 @@ Field<R> tan(const Field<T> &arg) {
 /**
  * @brief Arcsine
  */
-template <typename T, typename R = decltype(asin(std::declval<T>()))>
-Field<R> asin(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(asin(std::declval<T>()))>
+Field<R, BC> asin(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = asin(arg[X]);
     }
@@ -2176,9 +2355,9 @@ Field<R> asin(const Field<T> &arg) {
 /**
  * @brief Arccosine
  */
-template <typename T, typename R = decltype(acos(std::declval<T>()))>
-Field<R> acos(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(acos(std::declval<T>()))>
+Field<R, BC> acos(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = acos(arg[X]);
     }
@@ -2188,9 +2367,9 @@ Field<R> acos(const Field<T> &arg) {
 /**
  * @brief Arctangent
  */
-template <typename T, typename R = decltype(atan(std::declval<T>()))>
-Field<R> atan(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(atan(std::declval<T>()))>
+Field<R, BC> atan(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = atan(arg[X]);
     }
@@ -2200,9 +2379,9 @@ Field<R> atan(const Field<T> &arg) {
 /**
  * @brief Absolute value
  */
-template <typename T, typename R = decltype(abs(std::declval<T>()))>
-Field<R> abs(const Field<T> &arg) {
-    Field<R> res;
+template <typename T, typename BC, typename R = decltype(abs(std::declval<T>()))>
+Field<R, BC> abs(const Field<T, BC> &arg) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = abs(arg[X]);
     }
@@ -2213,9 +2392,10 @@ Field<R> abs(const Field<T> &arg) {
  * @brief Power
  * @param p exponent to which Field element is raised to.
  */
-template <typename T, typename P, typename R = decltype(pow(std::declval<T>()), std::declval<P>())>
-Field<R> pow(const Field<T> &arg, const P p) {
-    Field<R> res;
+template <typename T, typename BC, typename P,
+          typename R = decltype(pow(std::declval<T>()), std::declval<P>())>
+Field<R, BC> pow(const Field<T, BC> &arg, const P p) {
+    Field<R, BC> res;
     onsites (ALL) {
         res[X] = pow(arg[X], p);
     }
@@ -2225,8 +2405,8 @@ Field<R> pow(const Field<T> &arg, const P p) {
 /**
  * @brief Squared norm \f$|f|^2\f$
  */
-template <typename T>
-double squarenorm(const Field<T> &arg) {
+template <typename T, typename BC>
+double squarenorm(const Field<T, BC> &arg) {
     double r = 0;
     onsites (ALL) {
         r += squarenorm(arg[X]);
@@ -2235,28 +2415,28 @@ double squarenorm(const Field<T> &arg) {
 }
 
 
-template <typename T>
-double norm(const Field<T> &arg) {
+template <typename T, typename BC>
+double norm(const Field<T, BC> &arg) {
     return sqrt(squarenorm(arg));
 }
 
-template <typename T>
-Field<T> conj(const Field<T> &arg) {
+template <typename T, typename BC>
+Field<T, BC> conj(const Field<T, BC> &arg) {
     return arg.conj();
 }
 
-template <typename T, typename A = decltype(::dagger(std::declval<T>()))>
-Field<A> dagger(const Field<T> &arg) {
+template <typename T, typename BC, typename A = decltype(::dagger(std::declval<T>()))>
+Field<A, BC> dagger(const Field<T, BC> &arg) {
     return arg.dagger();
 }
 
-template <typename T, typename A = decltype(::real(std::declval<T>()))>
-Field<A> real(const Field<T> &arg) {
+template <typename T, typename BC, typename A = decltype(::real(std::declval<T>()))>
+Field<A, BC> real(const Field<T, BC> &arg) {
     return arg.real();
 }
 
-template <typename T, typename A = decltype(::imag(std::declval<T>()))>
-Field<A> imag(const Field<T> &arg) {
+template <typename T, typename BC, typename A = decltype(::imag(std::declval<T>()))>
+Field<A, BC> imag(const Field<T, BC> &arg) {
     return arg.imag();
 }
 
@@ -2269,8 +2449,9 @@ Field<A> imag(const Field<T> &arg) {
  * @param b Field b
  * @return double
  */
-template <typename A, typename B, typename R = decltype(std::declval<A>() - std::declval<B>())>
-double squarenorm_relative(const Field<A> &a, const Field<B> &b) {
+template <typename A, typename BA, typename B, typename BB,
+          typename R = decltype(std::declval<A>() - std::declval<B>())>
+double squarenorm_relative(const Field<A, BA> &a, const Field<B, BB> &b) {
     double res = 0;
     onsites (ALL) {
         res += squarenorm(a[X] - b[X]);
@@ -2280,9 +2461,9 @@ double squarenorm_relative(const Field<A> &a, const Field<B> &b) {
 
 /// @}
 
-template <typename T>
-Field<T> Field<T>::shift(const CoordinateVector &v) const {
-    Field<T> res;
+template <typename T, typename BC>
+Field<T, BC> Field<T, BC>::shift(const CoordinateVector &v) const {
+    Field<T, BC> res;
     shift(v, res, ALL);
     return res;
 }
@@ -2297,8 +2478,8 @@ Field<T> Field<T>::shift(const CoordinateVector &v) const {
 ///
 ///  This should happen very seldom, only if there are "by-hand" start_gather operations and these
 ///  are not needed.
-template <typename T>
-void Field<T>::drop_comms(Direction d, Parity p) const {
+template <typename T, typename BC>
+void Field<T, BC>::drop_comms(Direction d, Parity p) const {
 #if !defined(GPU_CCL)
     if (hila::is_comm_initialized()) {
 #if HALO_DEPTH > 1
@@ -2337,8 +2518,8 @@ void Field<T>::drop_comms(Direction d, Parity p) const {
 
 
 ///  @internal And a convenience combi function
-template <typename T>
-void Field<T>::gather(Direction d, Parity p) const {
+template <typename T, typename BC>
+void Field<T, BC>::gather(Direction d, Parity p) const {
     start_gather(d, p);
     wait_gather(d, p);
 }
@@ -2349,8 +2530,8 @@ void Field<T>::gather(Direction d, Parity p) const {
 #include "field_comm.h"
 
 
-template <typename T>
-void Field<T>::random() {
+template <typename T, typename BC>
+void Field<T, BC>::random() {
 
 #if defined(CUDA) || defined(HIP)
 
@@ -2375,8 +2556,8 @@ void Field<T>::random() {
 #endif
 }
 
-template <typename T>
-void Field<T>::gaussian_random(double width) {
+template <typename T, typename BC>
+void Field<T, BC>::gaussian_random(double width) {
 
 #if defined(CUDA) || defined(HIP)
 
@@ -2448,7 +2629,7 @@ inline void dummy_X_f() {
  * need to be explicitly seen by hilapp during 1st pass in order to
  * generater necessary functions.  Add here ops as needed
  */
-template <typename T>
+template <typename T, typename BC>
 inline void ensure_field_operators_exist() {
 
     ensure_unary_minus_is_loop_function<T>();
@@ -2456,7 +2637,7 @@ inline void ensure_field_operators_exist() {
 
     // make shift also explicit
     CoordinateVector v = 0;
-    Field<T> f;
+    Field<T, BC> f;
     f = f.shift(v);
 #ifdef FIELD_COPY_ON_WRITE
     f.copy(f);

@@ -4,6 +4,10 @@
 #include <string>
 #include <vector>
 #include <list>
+#include <set>
+#include <map>
+#include <optional>
+#include <cstdlib>
 #include <iostream>
 
 #include "clang/AST/AST.h"
@@ -71,6 +75,7 @@ extern llvm::cl::opt<bool> funcinfo;
 extern llvm::cl::opt<bool> no_output;
 extern llvm::cl::opt<bool> syntax_only;
 extern llvm::cl::opt<bool> check_initialization;
+extern llvm::cl::opt<bool> idx_eval_diags;
 extern llvm::cl::opt<std::string> output_filename;
 extern llvm::cl::opt<std::string> static_compiler;
 extern llvm::cl::opt<bool> vanilla;
@@ -88,8 +93,6 @@ extern llvm::cl::opt<int> verbosity;
 extern llvm::cl::opt<int> avx_info;
 extern llvm::cl::opt<bool> comment_pragmas;
 extern llvm::cl::opt<std::string> cppstd;
-
-extern llvm::cl::opt<bool> allow_func_globals;
 
 // save also the original argc and argv
 extern int argc;
@@ -149,6 +152,43 @@ struct field_ref {
     int deep_k;
     Expr *deep_dirExpr; // the Direction expression
     bool deep_negate;   // if true, the direction is -(deep_dirExpr)
+    // the assignment expr if ref is the lhs of plain f[X] = ... whose value is not used,
+    // nullptr otherwise.  Used for writing the field directly at the assignment
+    Expr *assignExpr;
+    // nn Direction expression d of X + d or X - d (dir_negate), nullptr if not nn
+    Expr *dirE;
+    bool dir_negate;
+    // refs synthesized for accesses in field functions (field_function.cpp) have no
+    // fullExpr and parityExpr: ff_call is the call, the code for the access is stored
+    // in replacement
+    Expr *ff_call;
+    std::string replacement;
+    std::string deep_dir_str; // deep halo direction if no deep_dirExpr (constant)
+
+    // field accessed with index that depends on a loop local variable, eg U[mu] inside
+    // foralldir(mu). Only the form base[index] is supported, ref_base is "U" and ref_index "mu".
+    // ref_idx_set holds the values the index can have, obtained from
+    // analyse_loop_local_field_refs()
+    bool is_loop_local_ref;
+    Expr *ref_base;
+    Expr *ref_index;
+    std::set<int64_t> ref_idx_set;
+
+    // A nearest neighbour reference X + dir or X - dir (dirE, dir_negate above) with a loop local
+    // direction: loop_local_dirs holds the (index value, direction) pairs the reference uses,
+    // obtained in analyse_loop_local_field_refs(). The index value is that of ref_index for a field
+    // with a loop local index, otherwise 0. If idx/dir are unknown all directions are gathered
+    std::set<std::pair<int64_t, int64_t>> loop_local_dirs;
+    bool loop_local_dirs_known;
+
+    // Conditional gathers, see loop_param_info: for each (index value, direction) the reference
+    // uses, the combinations of the loop parameter values with which it is used, as a bit mask.
+    // The index value is as in loop_local_dirs, the direction is that of loop_local_dirs or -1 for
+    // the direction of a reference without a loop local direction (e.g. f[X + e_x]).
+    // param_use_any: the combinations with which any may be used. If !param_use_known, all are.
+    std::map<std::pair<int64_t, int64_t>, uint64_t> param_use;
+    uint64_t param_use_any;
+    bool param_use_known;
 
     field_ref() {
         fullExpr = nameExpr = parityExpr = nullptr;
@@ -160,6 +200,15 @@ struct field_ref {
         deep_k = 0;
         deep_dirExpr = nullptr;
         deep_negate = false;
+        assignExpr = nullptr;
+        dirE = nullptr;
+        dir_negate = false;
+        ff_call = nullptr;
+        is_loop_local_ref = false;
+        ref_base = ref_index = nullptr;
+        loop_local_dirs_known = false;
+        param_use_any = 0;
+        param_use_known = false;
     }
 
     ~field_ref() {
@@ -184,10 +233,15 @@ struct dir_ptr {
     int deep_k;                 // > 0 for axis offset X + k*dir from deep halo, see field_ref
     Expr *deep_dirExpr;
     bool deep_negate;
+    Expr *dirE;      // nn Direction expression, see field_ref
+    bool dir_negate;
+    std::string deep_dir_str; // see field_ref
 
     dir_ptr() {
         ref_list = {};
         parityExpr = nullptr;
+        dirE = nullptr;
+        dir_negate = false;
         count = 0;
         deep_k = 0;
         deep_dirExpr = nullptr;
@@ -270,14 +324,49 @@ struct field_info {
     bool is_read_nb;        // read using nn-neighbours
     bool is_read_offset;    // read with an offset (non-nn) index
     bool is_loop_local_dir; // is read with loop local direction?
+    bool is_read_atX_in_func; // read at X in a field function, see field_function.cpp
     int first_assign_seq;   // the sequence of the first assignment
+
+    // A field accessed with a loop local index, e.g. U[mu] inside foralldir(mu)
+    // fields in arrays (like GaugeField) can not be referred to outside the loop with old_name.
+    // Instead there is one Field variable for each possible index value, generate names with
+    // outside_loop_names()
+    bool is_loop_local_ref;
+    std::string ref_base_str;      // eg. "U" in U[mu]
+    std::string ref_index_type;    // type of the index, eg "Direction"
+    std::set<int64_t> ref_idx_set; // all possible values the index takes
+
+    // The directions to gather for the loop local directions of the references, for each index
+    // value (0 for a field without a loop local index). If loop_local_dirs_known is false, all
+    // directions are gathered. See TopLevelVisitor::gather_directions().
+    bool loop_local_dirs_known;
+    std::map<int64_t, std::set<int64_t>> loop_local_gather_dirs;
 
     field_info() {
         type_template = old_name = new_name = loop_ref_name = "";
         is_written = is_read_nb = is_read_atX = is_read_offset = is_loop_local_dir = false;
+        is_read_atX_in_func = false;
+        is_loop_local_ref = false;
+        loop_local_dirs_known = true;
         first_assign_seq = 0;
         dir_list = {};
         ref_list = {};
+    }
+
+    /// The expression of the field for the index value `idx`, e.g. "U[static_cast<Direction>(0)]"
+    std::string loop_local_ref_expr(int64_t idx) const {
+        return ref_base_str + "[static_cast<" + ref_index_type + ">(" + std::to_string(idx) + ")]";
+    }
+
+    /// The Field variables to use before and after the loop, e.g. for gathers: new_name, or for a
+    /// field with a loop local index, need a variable for each possible index value..
+    std::vector<std::string> outside_loop_names() const {
+        if (!is_loop_local_ref)
+            return {new_name};
+        std::vector<std::string> names;
+        for (int64_t idx : ref_idx_set)
+            names.push_back(new_name + "_" + (idx < 0 ? "m" : "") + std::to_string(std::abs(idx)));
+        return names;
     }
 
     ~field_info() {
@@ -407,6 +496,35 @@ struct special_function_call {
     int scope;
 };
 
+/// Variables defined outside the site loop, whose values decide which gathers are needed, e.g. d1
+/// in
+///     foralldir(d1) onsites(ALL) foralldir(d2) if (d2 != d1) s[X] += f[d2][X + d1];
+/// where f[d1] is not gathered in direction d1. These are Direction (values 0 ... NDIM-1), bool or
+/// enum (values 0 ... n-1) variables. The loop body is evaluated for each combination of their
+/// values, see TopLevelVisitor::analyse_loop_local_field_refs(). The combination is numbered
+/// c = v_0 + size_0 * (v_1 + size_1 * (...)). Before the loop the variable HILA_param_bit_ is
+/// 1 << c, or 1 << 63 if a value is not one of these, and a gather is done
+/// if (HILA_param_bit_ & mask), where the mask has the bits of the combinations that use it and
+/// bit 63. See TopLevelVisitor::gather_directions().
+struct loop_param_info {
+    std::vector<std::string> names;
+    std::vector<int64_t> sizes;
+    uint64_t n_combos = 0;      // product of the sizes, 0 if there are no parameters
+    uint64_t failed_combos = 0; // the combinations for which the evaluation did not succeed
+
+    static constexpr uint64_t max_combos = 63; // bit 63 is for other values
+    static constexpr uint64_t other_values_bit = uint64_t(1) << 63;
+
+    uint64_t all_combos() const {
+        return n_combos == 0 ? 0 : (uint64_t(1) << n_combos) - 1;
+    }
+    void clear() {
+        names.clear();
+        sizes.clear();
+        n_combos = failed_combos = 0;
+    }
+};
+
 /// Stores the parity of the current loop: Expr, value (if known), Expr as string
 struct loop_info_struct {
     const Expr *parity_expr;
@@ -426,6 +544,7 @@ struct loop_info_struct {
     std::vector<var_info *> conditional_vars; // may depend on variables
     Expr *condExpr;
     bool need_loop_coordinate; // this is used for typewriter order
+    loop_param_info params;    // see loop_param_info
 
     SourceRange range;
 
@@ -434,8 +553,68 @@ struct loop_info_struct {
             need_loop_coordinate = false;
         conditional_vars.clear();
         condExpr = nullptr;
+        params.clear();
     }
 };
+
+/// Field functions: functions with an X_index_type parameter, which access the fields given
+/// as parameters with f[X] or f[X + dir].  These can be called from site loops, see
+/// field_function.cpp
+enum class ff_param { OTHER, FIELD, X };
+
+/// A field access f[X] or f[X + dir] in a field function, where dir is a constant or a
+/// parameter of the function.  In the "value" form of the function each access is a
+/// parameter, and the call site passes the field value
+struct ff_access {
+    int param;              // index of the Field parameter
+    bool atX;               // f[X]
+    bool is_const;          // constant direction
+    unsigned const_value;   // its value, negative directions + 50 as in field_ref
+    std::string const_str;  // and the direction as an expression valid anywhere
+    int dir_param;          // index of the Direction parameter if not constant
+    bool negate;            // f[X - dir]
+    // f[X + offset], non-nn.  offset_tmpl is the offset expression where the parameters
+    // are ff_param_marker(i), replaced with the arguments at the call.  Axis offset
+    // X + axis_k * dir (|axis_k| >= 2, dir as above) can be read from the deep halo
+    bool is_offset;
+    std::string offset_tmpl;
+    int axis_k;
+};
+
+/// marker for parameter i in ff_access::offset_tmpl
+inline std::string ff_param_marker(int i) {
+    return "HILA__ffparam" + std::to_string(i) + "_";
+}
+
+struct field_function_info {
+    FunctionDecl *decl;               // the definition of the function (or template pattern)
+    std::vector<ff_param> param_kind; // kind of each parameter
+    std::vector<bool> read_atX;       // field parameter read at X
+    std::vector<bool> read_nb;        // field parameter read at X + dir
+    bool contains_random;
+    bool ok;                              // false if there were errors
+    std::vector<FunctionDecl *> instances; // GPU: instances whose callees are marked
+    // value form: field values are passed as parameters, accesses lists these.
+    // Otherwise the function accesses the fields (directions not known at the call)
+    bool value_form;
+    std::vector<ff_access> accesses;
+};
+
+/// a call to a field function inside a site loop
+struct field_function_call {
+    CallExpr *call;
+    field_function_info *ffi;
+    std::vector<field_ref *> refs; // value form: the refs for ffi->accesses
+};
+
+/// set the code for a field reference: replace the expression in the loop, or store it
+/// for synthesized field function refs
+inline void replace_field_ref(srcBuf &sb, field_ref *ref, const std::string &s) {
+    if (ref->fullExpr != nullptr)
+        sb.replace(ref->fullExpr, s);
+    else
+        ref->replacement = s;
+}
 
 /// Stores information about loop function arguments
 struct argument_info {
@@ -561,6 +740,9 @@ void reset_vectorizable_types();
 /// and clear loop function info
 void clear_loop_functions_in_compilation_unit();
 
+/// and field function info
+void clear_field_functions_in_compilation_unit();
+
 /// check if macro "name" is defined (non-function macros only)
 bool is_macro_defined(const char *name, std::string *arg = nullptr);
 
@@ -588,6 +770,7 @@ extern std::list<loop_const_expr_ref> loop_const_expr_ref_list;
 extern std::list<special_function_call> special_function_call_list;
 extern std::list<selection_info> selection_info_list;
 extern std::vector<reduction_expr> reduction_list;
+extern std::vector<field_function_call> field_function_call_list;
 
 
 // struct func_prototype_struct {

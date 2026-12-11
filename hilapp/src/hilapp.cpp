@@ -34,6 +34,7 @@ std::list<loop_const_expr_ref> loop_const_expr_ref_list = {};
 std::list<special_function_call> special_function_call_list = {};
 std::list<selection_info> selection_info_list = {};
 std::vector<reduction_expr> reduction_list = {};
+std::vector<field_function_call> field_function_call_list = {};
 
 // std::vector<func_prototype_struct> prototype_vector = {};
 
@@ -59,12 +60,6 @@ llvm::cl::opt<std::string> cmdline::dummy_incl("I", llvm::cl::value_desc("direct
                                                llvm::cl::desc("Directory for include file search"),
                                                llvm::cl::cat(HilappCategory));
 
-llvm::cl::opt<bool> cmdline::allow_func_globals(
-    "allow-func-globals",
-    llvm::cl::desc("Allow using global or extern variables in functions called from site loops."
-                   "\nThis will not work in kernelized code (for example GPUs)"),
-    llvm::cl::cat(HilappCategory));
-
 llvm::cl::opt<bool> cmdline::funcinfo("ident-functions",
                                       llvm::cl::desc("Comment function call types in output"),
                                       llvm::cl::cat(HilappCategory));
@@ -83,7 +78,8 @@ llvm::cl::opt<std::string> cmdline::output_filename(
 llvm::cl::opt<std::string> cmdline::static_compiler(
     GET_INCLUDES_WITH,
     llvm::cl::desc(
-        "compiler to help find std include files (default: latest g++, disable with 'none')"),
+        "(static hilapp) use the C++ standard library of the gcc installation of this "
+        "compiler\n(default: newest g++-N or g++; 'none': let clang search for gcc)"),
     llvm::cl::value_desc("compiler"), llvm::cl::cat(HilappCategory));
 
 // llvm::cl::opt<bool>
@@ -98,6 +94,12 @@ llvm::cl::opt<bool> cmdline::no_interleaved_comm(
 llvm::cl::opt<bool> cmdline::check_initialization(
     "check-init",
     llvm::cl::desc("Insert checks that Field variables are appropriately initialized before use"),
+    llvm::cl::cat(HilappCategory));
+
+llvm::cl::opt<bool> cmdline::idx_eval_diags(
+    "idx-eval-diags",
+    llvm::cl::desc("Print the internal diagnostics of the index expression evaluator when the\n"
+                   "values of a Field index in a site loop can not be determined"),
     llvm::cl::cat(HilappCategory));
 
 // List of targets that can be specified in command line arguments
@@ -200,19 +202,6 @@ void handle_cmdline_target(codetype &target) {
 
     if (cmdline::CUDA || cmdline::HIP || cmdline::openacc)
         target.GPU = true;
-
-    if (target.GPU && cmdline::allow_func_globals) {
-        llvm::errs() << "hilapp commandline error: gpu target architecture '";
-        if (target.cuda)
-            llvm::errs() << "cuda";
-        else if (target.hip)
-            llvm::errs() << "hip";
-        else if (target.openacc)
-            llvm::errs() << "openacc";
-        llvm::errs() << "' is not compatible with option '-allow-func-globals'\n";
-
-        exit(1);
-    }
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1038,6 +1027,7 @@ class MyFrontendAction : public ASTFrontendAction {
         field_decl = nullptr;
         reset_vectorizable_types();
         clear_loop_functions_in_compilation_unit();
+        clear_field_functions_in_compilation_unit();
 
         return (true);
     }
@@ -1283,6 +1273,13 @@ int main(int argc, const char **argv) {
             if (p && p[0] == '-' && p[1] == 'I')
                 llvm::errs() << "    " << p + 2 << '\n';
         }
+        for (const char *p : av) {
+            if (p && (strncmp(p, "-resource-dir", 13) == 0 ||
+                      strncmp(p, "--gcc-install-dir", 17) == 0 ||
+                      strncmp(p, "--gcc-toolchain", 15) == 0))
+                llvm::errs() << "    " << p << '\n';
+        }
+        llvm::errs() << "    (for the full include search list, add '-- -v')\n";
     }
 
     // ClangTool::run accepts a FrontendActionFactory, which is then used to

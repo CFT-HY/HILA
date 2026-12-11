@@ -15,7 +15,88 @@
 #include <csignal>
 #include <cstring>
 
+#if (defined(CUDA) || defined(HIP)) && !defined(HILAPP) && GPU_TIMERS == 1
+#define HILA_GPU_EVENT_TIMERS
+#include <deque>
+#endif
+
 namespace hila {
+
+/////////////////////////////////////////////////////////////////
+/// GPU event timers (GPU_TIMERS == 1).
+/// start() and stop() record events on the default stream 0, which orders them with
+/// all work on blocking streams.  The (start, stop) event pairs are kept in a queue and
+/// added to the timer when the GPU has passed them (checked without blocking at
+/// start()), or at the latest in value() / report().  Events are reused from a pool.
+/// Events are not used before the GPU device is chosen (enable_gpu_timers()), otherwise
+/// all ranks would create a context on device 0; intervals started before that use
+/// the host clock.
+/////////////////////////////////////////////////////////////////
+
+#ifdef HILA_GPU_EVENT_TIMERS
+
+static bool gpu_timers_enabled = false;
+static std::vector<gpuEvent_t> gpu_event_pool;
+
+// max number of pending intervals per timer before stop() waits for the oldest
+static constexpr size_t max_pending_gpu_intervals = 256;
+
+// check completed intervals only when this many are pending (amortizes event queries)
+static constexpr size_t gpu_resolve_batch = 64;
+
+struct gpu_timer_events {
+    gpuEvent_t start_event;
+    std::deque<std::pair<gpuEvent_t, gpuEvent_t>> pending;
+};
+
+static gpuEvent_t get_gpu_event() {
+    gpuEvent_t ev;
+    if (gpu_event_pool.empty()) {
+        gpuEventCreate(&ev);
+    } else {
+        ev = gpu_event_pool.back();
+        gpu_event_pool.pop_back();
+    }
+    return ev;
+}
+
+#else
+struct gpu_timer_events {};
+#endif
+
+void enable_gpu_timers() {
+#ifdef HILA_GPU_EVENT_TIMERS
+    gpu_timers_enabled = true;
+#endif
+}
+
+void timer::resolve_gpu_events(size_t max_pending) {
+#ifdef HILA_GPU_EVENT_TIMERS
+    if (gpu_ev == nullptr)
+        return;
+    auto &q = gpu_ev->pending;
+    while (!q.empty()) {
+        auto [ev_start, ev_stop] = q.front();
+        if (q.size() > max_pending) {
+            gpuEventSynchronize(ev_stop);
+        } else {
+            auto status = gpuEventQuery(ev_stop);
+            if (status == gpuErrorNotReady) {
+                // not an error, but clear it so that later error checks do not see it
+                (void)gpuGetLastError();
+                break;
+            }
+            GPU_CHECK(status);
+        }
+        float ms;
+        gpuEventElapsedTime(&ms, ev_start, ev_stop);
+        t_total += 1e-3 * ms;
+        gpu_event_pool.push_back(ev_start);
+        gpu_event_pool.push_back(ev_stop);
+        q.pop_front();
+    }
+#endif
+}
 
 // This stores the start time of the program
 static double start_time = -1.0;
@@ -37,6 +118,9 @@ void timer::init(const char *tag) {
 
 // remove the timer also from the list
 void timer::remove() {
+    // GPU events are not destroyed here: static timers are destroyed after the GPU is closed
+    delete gpu_ev;
+    gpu_ev = nullptr;
     for (auto it = timer_list.begin(); it != timer_list.end(); ++it) {
         if (*it == this) {
             timer_list.erase(it);
@@ -49,6 +133,17 @@ void timer::reset() {
     t_start = t_total = 0.0;
     count = 0;
     is_on = is_error = false;
+    interval_on_gpu = false;
+#ifdef HILA_GPU_EVENT_TIMERS
+    if (gpu_ev != nullptr) {
+        // re-recording a pending event is allowed, so these can go back to the pool
+        for (auto &p : gpu_ev->pending) {
+            gpu_event_pool.push_back(p.first);
+            gpu_event_pool.push_back(p.second);
+        }
+        gpu_ev->pending.clear();
+    }
+#endif
 }
 
 void timer::error() {
@@ -70,8 +165,21 @@ double timer::start() {
         timer_list.push_back(this);
     }
 
-#ifdef GPU_SYNCHRONIZE_TIMERS
+#if (defined(CUDA) || defined(HIP)) && GPU_TIMERS == 2
     gpuStreamSynchronize(0);
+#endif
+
+#ifdef HILA_GPU_EVENT_TIMERS
+    interval_on_gpu = gpu_timers_enabled && mode == gpu_timing;
+    if (interval_on_gpu) {
+        if (gpu_ev == nullptr)
+            gpu_ev = new gpu_timer_events;
+        // add completed earlier intervals in batches, without waiting
+        if (gpu_ev->pending.size() >= gpu_resolve_batch)
+            resolve_gpu_events(max_pending_gpu_intervals);
+        gpu_ev->start_event = get_gpu_event();
+        gpuEventRecord(gpu_ev->start_event, 0);
+    }
 #endif
 
     t_start = hila::gettime();
@@ -83,17 +191,30 @@ double timer::stop() {
         error();
     is_on = false;
 
-#ifdef GPU_SYNCHRONIZE_TIMERS
+#if (defined(CUDA) || defined(HIP)) && GPU_TIMERS == 2
     gpuStreamSynchronize(0);
 #endif
 
     double e = hila::gettime();
-    t_total += (e - t_start);
+
+#ifdef HILA_GPU_EVENT_TIMERS
+    if (interval_on_gpu) {
+        gpuEvent_t ev = get_gpu_event();
+        gpuEventRecord(ev, 0);
+        gpu_ev->pending.emplace_back(gpu_ev->start_event, ev);
+        interval_on_gpu = false;
+        if (gpu_ev->pending.size() > max_pending_gpu_intervals)
+            resolve_gpu_events(max_pending_gpu_intervals);
+    } else
+#endif
+        t_total += (e - t_start);
+
     count++;
     return e;
 }
 
 timer_value timer::value() {
+    resolve_gpu_events(0);
     timer_value r;
     r.time = t_total;
     r.count = count;
@@ -101,6 +222,7 @@ timer_value timer::value() {
 }
 
 void timer::report(bool print_not_timed) {
+    resolve_gpu_events(0);
     if_rank0() {
         char line[202];
 
@@ -133,11 +255,12 @@ void report_timers() {
         if (timer_list.size() > 0) {
 
 #if defined(CUDA) || defined(HIP)
-#if defined(GPU_SYNCHRONIZE_TIMERS)
-            hila::out << "TIMERS: synchronized to GPU kernel execution (GPU_SYNCHRONIZE_TIMERS "
-                         "defined)\n";
+#if GPU_TIMERS == 1
+            hila::out << "TIMERS: GPU event timing (GPU_TIMERS=1)\n";
+#elif GPU_TIMERS == 2
+            hila::out << "TIMERS: synchronized to GPU kernel execution (GPU_TIMERS=2)\n";
 #else
-            hila::out << "TIMERS: GPU_SYNCHRONIZE_TIMERS not defined, fine-grained timing "
+            hila::out << "TIMERS: host clock only (GPU_TIMERS=0), fine-grained timing "
                          "likely to be incorrect\n";
 #endif
 #endif

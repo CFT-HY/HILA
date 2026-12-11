@@ -2,6 +2,7 @@
 #define TOPLEVELVISITOR_H
 
 #include <string>
+#include <functional>
 #include "clang/AST/AST.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/RecursiveASTVisitor.h"
@@ -28,6 +29,13 @@
 
 class TopLevelVisitor;
 extern TopLevelVisitor *g_TopLevelVisitor;
+struct Idx_expr_evaluator;
+
+/// A direction to gather before a site loop, see TopLevelVisitor::gather_directions()
+struct gather_dir {
+    std::string dir;   // the Direction expression
+    std::string guard; // "if (...) " to put before the gather statement, or empty
+};
 
 class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLevelVisitor> {
 
@@ -44,6 +52,7 @@ class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLev
         int stmt_sequence;        // sequence number of full statements in loops.  Full stmts
                                   // separated by ;
         bool in_loop_body;        // true if in site loop
+        Stmt *current_loop_body;  // ptr to the site loop body or null if not in_loop_body
         bool accept_field_parity; // if parity of loop not resolved yet
         bool loop_function_next;
     } parsing_state;
@@ -60,6 +69,7 @@ class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLev
         parsing_state.ast_depth = 1;
         parsing_state.stmt_sequence = 0;
         parsing_state.in_loop_body = false;
+        parsing_state.current_loop_body = nullptr;
         parsing_state.accept_field_parity = false;
         parsing_state.loop_function_next = false;
     }
@@ -131,7 +141,18 @@ class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLev
 
     // void check_allowed_assignment(Stmt *s);
 
+    bool analyse_loop_local_field_refs(Stmt *loop_body);
+    std::vector<std::pair<const VarDecl *, int64_t>>
+    find_loop_params(Stmt *loop_body, const Idx_expr_evaluator &evaluator);
+    void evaluate_loop_params(Stmt *loop_body, Idx_expr_evaluator &evaluator);
+    int number_of_directions();
+    bool check_loop_local_ref_bounds(const field_info &l);
+    std::optional<std::vector<gather_dir>> gather_directions(const field_info &l,
+                                                             const std::string &name);
+    std::string loop_param_bit_decl();
     bool check_field_ref_list();
+    bool is_assignment_value_unused(Stmt *s);
+    bool field_direct_write(const field_info &l);
 
     void check_var_info_list();
 
@@ -145,6 +166,10 @@ class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLev
     std::string deep_dir_string(const dir_ptr &d, srcBuf &loopBuf, bool in_loop);
     void generate_deep_gathers(std::stringstream &code);
     bool has_deep_refs();
+
+    /// neighbour value expression val (X + k*dir) of field l with its b.c. applied
+    std::string bc_nb_value(const field_info &l, const std::string &val, const std::string &dir,
+                            int k, bool have_site);
 
     bool handle_field_X_expr(Expr *e, bool &is_assign, bool is_compound, bool is_X,
                              bool is_func_arg = false);
@@ -181,11 +206,21 @@ class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLev
 
     bool loop_function_check(Decl *fd);
 
+    void visit_loop_function_decl(Decl *d);
+
     void process_loop_functions();
 
     void visit_loop_function_calls(std::vector<call_info_struct> &calls);
 
     bool handle_special_loop_function(CallExpr *Call);
+
+    /// field functions, see field_function.cpp
+    bool is_field_function(const FunctionDecl *D);
+    field_function_info *get_field_function(FunctionDecl *D);
+    bool handle_field_function_call(CallExpr *Call);
+    bool synthesize_offset_ref(CallExpr *Call, const ff_access &a, field_ref &r);
+    void replace_field_function_args(srcBuf &loopBuf);
+    std::string mapped_dir_name(srcBuf &loopBuf, const dir_ptr &d);
 
     bool handle_global_var_decl(Decl *D);
 
@@ -232,6 +267,13 @@ class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLev
 
     void handle_field_plus_offsets(std::stringstream &code, srcBuf &loopbuf, std::string &par,
                                    std::string &tail);
+
+    std::set<const field_ref *> preload_loop_local_refs(
+        const field_info &l, std::stringstream &code, srcBuf &loopBuf,
+        const std::string &looping_var,
+        const std::function<std::string(const std::string &, const std::string &)> &get,
+        const std::function<std::string(const std::string &, const std::string &)> &nb_index,
+        bool have_site);
 
     void generate_field_code(std::stringstream &code, bool &generate_wait_loops);
 

@@ -167,6 +167,8 @@ void TopLevelVisitor::generate_code(Stmt *S) {
 
     // then, generate new names for field variables in loop
     handle_field_info(code, is_cow, S);
+    // for the gathers needed only with some values of variables defined outside the loop
+    code << loop_param_bit_decl();
 
     // change the f[X+offset] -references, generate code
     std::string tail;
@@ -267,6 +269,18 @@ void TopLevelVisitor::handle_field_info(std::stringstream &code, bool is_cow, St
             d.name_with_dir = l.new_name + "_dir" + std::to_string(++i);
         }
 
+        if (l.is_loop_local_ref) {
+            // A field with a loop local index, e.g. U[mu], can not be referred to here. Make a
+            // ref to each field it can be, these are not written to..
+            const std::vector<std::string> names = l.outside_loop_names();
+            auto idx = l.ref_idx_set.begin();
+            for (const std::string &name : names) {
+                code << "const Field" << l.type_template << " & " << name << " = "
+                     << l.loop_local_ref_expr(*idx++) << ";\n";
+            }
+            continue;
+        }
+
         // make a ref to the field name
         if (!l.is_written)
             code << "const ";
@@ -276,9 +290,11 @@ void TopLevelVisitor::handle_field_info(std::stringstream &code, bool is_cow, St
     // check alloc and do it if needed
     for (field_info &l : field_info_list)
         if (l.is_written) {
-            code << l.new_name << ".check_alloc();\n";
-            if (is_cow) {
-                code << l.new_name << ".will_change();\n";
+            for (const std::string &name : l.outside_loop_names()) {
+                code << name << ".check_alloc();\n";
+                if (is_cow) {
+                    code << name << ".will_change();\n";
+                }
             }
         }
 
@@ -296,11 +312,13 @@ void TopLevelVisitor::handle_field_info(std::stringstream &code, bool is_cow, St
     for (field_info &l : field_info_list) {
         std::string init_par{"Parity::none"};
 
-        if (l.is_read_nb || l.is_read_atX) {
-            if (loop_info.parity_value == Parity::all || (l.is_read_nb && l.is_read_atX)) {
+        // reads at X in field functions count as reads at X here
+        bool read_atX = l.is_read_atX || l.is_read_atX_in_func;
+        if (l.is_read_nb || read_atX) {
+            if (loop_info.parity_value == Parity::all || (l.is_read_nb && read_atX)) {
                 init_par = "ALL";
             } else {
-                if (l.is_read_atX)
+                if (read_atX)
                     init_par = loop_info.parity_str;
                 else
                     init_par = "opp_parity(" + loop_info.parity_str + ")";
@@ -320,9 +338,154 @@ void TopLevelVisitor::handle_field_info(std::stringstream &code, bool is_cow, St
             // }
         }
 
-        code << l.new_name << ".check_init(\"" << l.old_name << "\", " << init_par
-             << ", hila_this_file, " << get_linenumber(S) << ");\n";
+        const std::vector<std::string> names = l.outside_loop_names();
+        auto idx = l.ref_idx_set.begin();
+        for (const std::string &name : names) {
+            const std::string field_str =
+                l.is_loop_local_ref ? l.loop_local_ref_expr(*idx++) : l.old_name;
+            code << name << ".check_init(\"" << field_str << "\", " << init_par
+                 << ", hila_this_file, " << get_linenumber(S) << ");\n";
+        }
     }
+}
+
+///////////////////////////////////////////////////////////////////////////////////
+
+/// Used with FETCH_FIELD_REFS_LOOP_LOCAL, not used by default, seems to be slower...
+/// For a field with a loop local index, e.g. U[mu] inside
+/// foralldir(mu): read all the elements the references can use into arrays at the start of the
+/// loop body and replace the references with array accesses. E.g. for U[mu][X] and U[mu][X - mu]
+/// with mu = e_x, e_y:
+///   const T HILA_U_at_X[2] = {get(U_0, X), get(U_1, X)};
+///   const T HILA_U_dir1[2] = {get(U_0, X - e_x), get(U_1, X - e_y)};
+/// and U[mu][X - mu] -> HILA_U_dir1[hila::pair_position<0, 7, 1, 6>(mu, -mu)].
+/// The positions are constants if the loop over mu is unrolled.
+/// NOTE: all elements are read even if a reference is not executed for every value, e.g. if it is
+/// inside a branch.
+///
+/// `get(name, index)` is the expression of the element at `index` of the Field variable `name`
+/// (one of l.outside_loop_names()), `nb_index(name, dir)` the index of the neighbour to `dir`.
+/// The b.c. of the field is applied to the neighbour values, see bc_nb_value(); have_site: as
+/// there.
+/// Returns the references that were replaced. The rest, refs to the deep halo or with
+/// unknown directions, are left for the caller.
+std::set<const field_ref *> TopLevelVisitor::preload_loop_local_refs(
+    const field_info &l, std::stringstream &code, srcBuf &loopBuf, const std::string &looping_var,
+    const std::function<std::string(const std::string &, const std::string &)> &get,
+    const std::function<std::string(const std::string &, const std::string &)> &nb_index,
+    bool have_site) {
+
+    std::set<const field_ref *> preloaded;
+
+    const std::vector<std::string> names = l.outside_loop_names();
+    std::map<int64_t, std::string> name_of; // index value -> Field variable
+    std::string value_list;
+    auto name_it = names.begin();
+    for (int64_t v : l.ref_idx_set) {
+        name_of[v] = *name_it++;
+        value_list += (value_list.empty() ? "" : ", ") + std::to_string(v);
+    }
+
+    auto index_of = [&](const field_ref *ref) {
+        return "static_cast<int64_t>(" + loopBuf.get(ref->ref_index->getSourceRange()) + ")";
+    };
+
+    // declare array `array` with elements `elems` and return its name. If an array with the same
+    // elements exists, e.g. for X - mu in two foralldir(mu) loops, return the name of that instead
+    std::map<std::vector<std::string>, std::string> arrays;
+    auto declare_array = [&](const std::string &array,
+                             const std::vector<std::string> &elems) -> std::string {
+        const auto [it, is_new] = arrays.insert({elems, array});
+        if (!is_new)
+            return it->second;
+        code << "const " << l.element_type << ' ' << array << '[' << elems.size() << "] = {";
+        for (size_t i = 0; i < elems.size(); i++)
+            code << (i > 0 ? ", " : "") << elems[i];
+        code << "};\n";
+        return array;
+    };
+
+    // refs at X: one element for each index value
+    std::vector<const field_ref *> at_X;
+    for (const field_ref *ref : l.ref_list)
+        if (!ref->is_direction)
+            at_X.push_back(ref);
+    if (!at_X.empty()) {
+        std::vector<std::string> elems;
+        for (const auto &[v, name] : name_of)
+            elems.push_back(get(name, looping_var));
+        const std::string array = declare_array(l.loop_ref_name, elems);
+        for (const field_ref *ref : at_X) {
+            loopBuf.replace(ref->fullExpr, array + "[hila::value_position<" + value_list + ">(" +
+                                               index_of(ref) + ")]");
+            preloaded.insert(ref);
+        }
+    }
+
+    for (const dir_ptr &d : l.dir_list) {
+        if (d.deep_k > 0 || d.ref_list.empty())
+            continue;
+
+        std::string dirname;
+        if (d.is_constant_direction)
+            dirname = d.direxpr_s; // orig. string
+        else
+            dirname = mapped_dir_name(loopBuf, d);
+
+        bool loop_local_dir = false;
+        for (const field_ref *ref : d.ref_list)
+            if (ref->is_loop_local_dir)
+                loop_local_dir = true;
+
+        if (!loop_local_dir) {
+            // the same direction for all index values, one element for each
+            std::vector<std::string> elems;
+            for (const auto &[v, name] : name_of)
+                elems.push_back(
+                    bc_nb_value(l, get(name, nb_index(name, dirname)), dirname, 1, have_site));
+            const std::string array = declare_array(d.name_with_dir, elems);
+            for (const field_ref *ref : d.ref_list) {
+                loopBuf.replace(ref->fullExpr, array + "[hila::value_position<" + value_list +
+                                                   ">(" + index_of(ref) + ")]");
+                preloaded.insert(ref);
+            }
+            continue;
+        }
+
+        // a loop local direction: one element for each (index value, direction) pair the refs
+        // use. Not possible if a pair is unknown
+        std::set<std::pair<int64_t, int64_t>> pairs;
+        bool known = true;
+        for (const field_ref *ref : d.ref_list) {
+            if (!ref->loop_local_dirs_known)
+                known = false;
+            for (const auto &p : ref->loop_local_dirs) {
+                if (name_of.count(p.first) == 0)
+                    known = false;
+                pairs.insert(p);
+            }
+        }
+        if (!known || pairs.empty())
+            continue;
+
+        std::vector<std::string> elems;
+        std::string pair_list;
+        for (const auto &[v, dir] : pairs) {
+            const std::string &name = name_of[v];
+            const std::string dir_s = "static_cast<Direction>(" + std::to_string(dir) + ")";
+            elems.push_back(bc_nb_value(l, get(name, nb_index(name, dir_s)), dir_s, 1, have_site));
+            pair_list += (pair_list.empty() ? "" : ", ") + std::to_string(v) + ", " +
+                         std::to_string(dir);
+        }
+        const std::string array = declare_array(d.name_with_dir, elems);
+        for (const field_ref *ref : d.ref_list) {
+            loopBuf.replace(ref->fullExpr, array + "[hila::pair_position<" + pair_list +
+                                               ">(" + index_of(ref) + ", static_cast<int64_t>(" +
+                                               dirname + "))]");
+            preloaded.insert(ref);
+        }
+    }
+    return preloaded;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////
@@ -391,8 +554,12 @@ void TopLevelVisitor::handle_field_plus_offsets(std::stringstream &code, srcBuf 
 
                     // and rewrite references to the offset field
                     for (field_ref *fr : new_fi.ref_list) {
-                        loopBuf.replace(fr->nameExpr, offset_field_name);
-                        loopBuf.replace(fr->parityExpr, "X");
+                        // field function refs have no expression in the loop, the code
+                        // is set as for other refs at X
+                        if (fr->parityExpr != nullptr) {
+                            loopBuf.replace(fr->nameExpr, offset_field_name);
+                            loopBuf.replace(fr->parityExpr, "X");
+                        }
                         fr->direxpr_s.clear();
                         fr->is_direction = false;           // no Direction
                         fr->info = &field_info_list.back(); // info points to new field_info
@@ -519,7 +686,8 @@ void TopLevelVisitor::mark_fields_changed(std::stringstream &code) {
     // finally mark modified fields
     for (field_info &l : field_info_list)
         if (l.is_written) {
-            code << l.new_name << ".mark_changed(" << loop_info.parity_str << ");\n";
+            for (const std::string &name : l.outside_loop_names())
+                code << name << ".mark_changed(" << loop_info.parity_str << ");\n";
         }
 }
 
@@ -768,3 +936,72 @@ get_stmt_str(le->dirExpr) + ", "
   }
 }
 */
+
+/////////////////////////////////////////////////////////////////////////////
+/// Check if the Field can be written directly at the assignments f[X] = ...,
+/// instead of writing the loop local variable at the end of the loop body.
+/// This avoids reading in the field (and writing it back) in loops with
+/// conditionals: the field is not read and all refs are plain assignments
+/// whose value is not used.
+/////////////////////////////////////////////////////////////////////////////
+
+bool TopLevelVisitor::field_direct_write(const field_info &l) {
+    if (!loop_info.has_conditional || !l.is_written || l.is_read_atX || l.is_read_nb ||
+        l.is_read_offset || l.ref_list.empty())
+        return false;
+    for (field_ref *ref : l.ref_list) {
+        if (ref->is_direction || ref->is_read || !ref->is_written || ref->assignExpr == nullptr)
+            return false;
+    }
+    return true;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// The (non-constant) Direction of d as it is in the loop body, after the variables
+/// have been renamed.  Field function refs (field_function.cpp) have only the
+/// direction expression, not X + dir
+/////////////////////////////////////////////////////////////////////////////
+
+std::string TopLevelVisitor::mapped_dir_name(srcBuf &loopBuf, const dir_ptr &d) {
+    if (d.parityExpr != nullptr)
+        return remove_X(loopBuf.get(d.parityExpr->getSourceRange()));
+    std::string s = "(" + loopBuf.get(d.dirE->getSourceRange()) + ")";
+    return d.dir_negate ? "-" + s : s;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+/// Neighbour value expression val, the value of X + k*dir of field l, with the
+/// boundary condition of the field applied (hila::bc_nb_value).  Periodic fields: val as is.
+/// have_site: HILA_site_ (local coordinates of X) is available in the loop
+//////////////////////////////////////////////////////////////////////////////
+
+std::string TopLevelVisitor::bc_nb_value(const field_info &l, const std::string &val,
+                                         const std::string &dir, int k, bool have_site) {
+    // field_type_is_periodic is conservative: if in doubt, wrap - bc_nb_value is then a no-op
+    if (l.nameExpr != nullptr && field_type_is_periodic(l.nameExpr->getType()))
+        return val;
+
+    std::string bctype = "Field" + l.type_template + "::boundary_condition_type";
+    // nearest neighbour without the site coordinates: use the b.c. edge mask
+    if (k == 1 && !have_site) {
+        std::string mask = target.kernelize ? "_dev_bc_edge" : "HILA_bc_edge_";
+        return "hila::bc_nb_value_cross<" + bctype + ">(" + val + ", " + dir + ", (" + mask +
+               "[" + looping_var + "] >> (" + dir + ")) & 1)";
+    }
+
+    std::string dim = "hila::bc_dim(" + dir + ")";
+    std::string coord, size;
+    if (target.kernelize) {
+        coord = have_site ? "hila_dev_coordinate(HILA_site_, " + dim + ")"
+                          : "get_dev_coordinate(" + looping_var + ", " + dim + ")";
+        size = "hila_loop_lattice_size((Direction)" + dim + ")";
+    } else {
+        coord = have_site ? "(HILA_site_.lc[" + dim + "] + hila_loop_lattice.mynode.min[" + dim +
+                                "])"
+                          : "hila_loop_lattice.coordinate(" + looping_var + ", (Direction)" + dim +
+                                ")";
+        size = "hila_loop_lattice.l_size[" + dim + "]";
+    }
+    return "hila::bc_nb_value<" + bctype + ">(" + val + ", " + dir + ", " + std::to_string(k) +
+           ", " + coord + ", " + size + ")";
+}

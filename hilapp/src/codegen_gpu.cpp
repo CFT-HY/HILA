@@ -224,20 +224,21 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
 
     if (gpu_overlap_comm) {
         for (field_info &l : field_info_list) {
-            // If neighbour references exist, communicate them
-            if (!l.is_loop_local_dir) {
-                // "normal" dir references only here
-                for (dir_ptr &d : l.dir_list)
-                    if (d.count > 0) {
+            for (const std::string &name : l.outside_loop_names()) {
+                // If neighbour references exist, communicate them
+                if (const auto dirs = gather_directions(l, name)) {
+                    // the directions to gather, see gather_directions()
+                    for (const auto &[dir, guard] : *dirs) {
 
-                        code << "_dir_mask_ |= " << l.new_name << ".pack_buffers(" << d.direxpr_s
-                             << ", " << loop_info.parity_str << ", halo_stream);\n";
+                        code << guard << "_dir_mask_ |= " << name << ".pack_buffers(" << dir << ", "
+                             << loop_info.parity_str << ", halo_stream);\n";
                     }
-            } else {
-                code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                        "++HILA_dir_) {\n"
-                     << "_dir_mask_ |= " << l.new_name << ".pack_buffers(HILA_dir_,"
-                     << loop_info.parity_str << ", halo_stream);\n}\n";
+                } else {
+                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                            "++HILA_dir_) {\n"
+                         << "_dir_mask_ |= " << name << ".pack_buffers(HILA_dir_,"
+                         << loop_info.parity_str << ", halo_stream);\n}\n";
+                }
             }
         }
     }
@@ -290,81 +291,83 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
         if (!gpu_ccl && !gpu_shmem) {
             // Start the communication first
             for (field_info &l : field_info_list) {
-                // If neighbour references exist, communicate them
-                if (!l.is_loop_local_dir) {
-                    // "normal" dir references only here
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
+                for (const std::string &name : l.outside_loop_names()) {
+                    // If neighbour references exist, communicate them
+                    if (const auto dirs = gather_directions(l, name)) {
+                        // the directions to gather, see gather_directions()
+                        for (const auto &[dir, guard] : *dirs) {
 
-                            code << "_dir_mask_ |= " << l.new_name << ".start_communication("
-                                 << d.direxpr_s << ", " << loop_info.parity_str << ");\n";
+                            code << guard << "_dir_mask_ |= " << name << ".start_communication(" << dir
+                                 << ", " << loop_info.parity_str << ");\n";
                         }
-                } else {
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << "_dir_mask_ |= " << l.new_name << ".start_communication(HILA_dir_,"
-                         << loop_info.parity_str << ");\n}\n";
+                    } else {
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << "_dir_mask_ |= " << name << ".start_communication(HILA_dir_,"
+                             << loop_info.parity_str << ");\n}\n";
+                    }
                 }
             }
 
             // Wait for the communication to finish
             for (field_info &l : field_info_list) {
-                // If neighbour references exist, communicate them
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
-                            code << l.new_name << ".wait_gather(" << d.direxpr_s << ", "
-                                 << loop_info.parity_str << ");\n";
+                for (const std::string &name : l.outside_loop_names()) {
+                    // If neighbour references exist, communicate them
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
+                            code << guard << name << ".wait_gather(" << dir << ", " << loop_info.parity_str
+                                 << ");\n";
                         }
-                } else {
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << l.new_name << ".wait_gather(HILA_dir_," << loop_info.parity_str
-                         << ");\n}\n";
+                    } else {
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << name << ".wait_gather(HILA_dir_," << loop_info.parity_str
+                             << ");\n}\n";
+                    }
                 }
             }
         } else {
             bool code_generated = false;
             for (field_info &l : field_info_list) {
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
+                for (const std::string &name : l.outside_loop_names()) {
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
 
-                            code << "_dir_mask_ |= " << l.new_name << ".pack_buffers("
-                                 << d.direxpr_s << ", " << loop_info.parity_str
-                                 << ", halo_stream);\n";
+                            code << guard << "_dir_mask_ |= " << name << ".pack_buffers(" << dir << ", "
+                                 << loop_info.parity_str << ", halo_stream);\n";
                         }
-                } else {
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << "_dir_mask_ |= " << l.new_name << ".pack_buffers(HILA_dir_,"
-                         << loop_info.parity_str << ",halo_stream);\n}\n";
+                    } else {
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << "_dir_mask_ |= " << name << ".pack_buffers(HILA_dir_,"
+                             << loop_info.parity_str << ",halo_stream);\n}\n";
+                    }
                 }
             }
             for (field_info &l : field_info_list) {
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
+                for (const std::string &name : l.outside_loop_names()) {
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
                             if (!code_generated) {
                                 code_generated = true;
                                 if (gpu_ccl)
                                     code << "gcclGroupStart();\n";
                             }
 
-                            code << "_dir_mask_ |= " << l.new_name << ".stream_gather("
-                                 << d.direxpr_s << ", " << loop_info.parity_str
-                                 << ", halo_stream);\n";
+                            code << guard << "_dir_mask_ |= " << name << ".stream_gather(" << dir << ", "
+                                 << loop_info.parity_str << ", halo_stream);\n";
                         }
-                } else {
-                    if (!code_generated) {
-                        code_generated = true;
-                        if (gpu_ccl)
-                            code << "gcclGroupStart();\n";
+                    } else {
+                        if (!code_generated) {
+                            code_generated = true;
+                            if (gpu_ccl)
+                                code << "gcclGroupStart();\n";
+                        }
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << "_dir_mask_ |= " << name << ".stream_gather(HILA_dir_,"
+                             << loop_info.parity_str << ", halo_stream);\n}\n";
                     }
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << "_dir_mask_ |= " << l.new_name << ".stream_gather(HILA_dir_,"
-                         << loop_info.parity_str << ", halo_stream);\n}\n";
                 }
             }
             if (code_generated) {
@@ -372,22 +375,24 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
                     code << "gcclGroupEnd();\n";
                 if (gpu_shmem) {
                     code << "nvshmemx_quiet_on_stream(halo_stream);\n";
-                    code << "nvshmemx_barrier_all_on_stream(halo_stream);\n";
+                    // no barrier_all: the put-with-signal / signal-wait pair in
+                    // field_comm.h gives per-neighbour completion
                 }
             }
             for (field_info &l : field_info_list) {
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
+                for (const std::string &name : l.outside_loop_names()) {
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
 
-                            code << l.new_name << ".unpack_buffers(" << d.direxpr_s << ", "
+                            code << guard << name << ".unpack_buffers(" << dir << ", "
                                  << loop_info.parity_str << ", halo_stream);\n";
                         }
-                } else {
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << l.new_name << ".unpack_buffers(HILA_dir_," << loop_info.parity_str
-                         << ", halo_stream);\n}\n";
+                    } else {
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << name << ".unpack_buffers(HILA_dir_," << loop_info.parity_str
+                             << ", halo_stream);\n}\n";
+                    }
                 }
             }
             code << "gpuEventRecord(halo_event, halo_stream);\n"
@@ -417,6 +422,8 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
 
     // keep track if we have rv here
     bool loop_has_reductionvector_blocks = false;
+    bool loop_has_reductionvector = false;
+    bool loop_has_reductionvector_product = false;
 
     for (array_ref &ar : array_ref_list) {
         // llvm::errs() << "ARRAY " << ar.name << " REF TYPE IS " << ar.type << '\n';
@@ -478,6 +485,11 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             // Now there is reductionvector - do we have special reduction blocks or use atomic?
             // revisit this below and write out the "header"
 
+            // products are not summed from the copies, they use always atomics
+            loop_has_reductionvector = true;
+            if (ar.reduction_type == reduction::PRODUCT)
+                loop_has_reductionvector_product = true;
+
             std::string rv_block_str;
             if (is_macro_defined("GPU_VECTOR_REDUCTION_THREAD_BLOCKS", &rv_block_str)) {
                 int blocks = std::atoi(rv_block_str.c_str());
@@ -495,9 +507,32 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
         }
     }
 
-    if (use_thread_blocks) {
-        code << "if (N_blocks > " << thread_block_number << ") N_blocks = " << thread_block_number
-             << ";\n";
+    if (loop_has_reductionvector_product) {
+        loop_has_reductionvector_blocks = false;
+        use_thread_blocks = false;
+    }
+
+    if (loop_has_reductionvector) {
+        // ReductionVector: HILA_rv_ncopies_ = N_blocks * N_threads per-thread copies if they fit
+        // in GPU_VECTOR_REDUCTION_MAX_MEMORY, otherwise 0: atomic operations on a single copy
+        code << "unsigned HILA_rv_ncopies_ = 0;\n";
+        if (loop_has_reductionvector_blocks) {
+            code << "{\n"
+                 << "int HILA_rv_blocks_ = (N_blocks < " << thread_block_number << ") ? N_blocks : "
+                 << thread_block_number << ";\n"
+                 << "size_t HILA_rv_bytes_ = 0";
+            for (array_ref &ar : array_ref_list) {
+                if (ar.type == array_ref::REDUCTION)
+                    code << " + (size_t)(" << ar.size_expr << ") * sizeof(" << ar.element_type
+                         << ")";
+            }
+            code << ";\n"
+                 << "if (HILA_rv_bytes_ * N_threads * HILA_rv_blocks_ <= "
+                    "(size_t)(GPU_VECTOR_REDUCTION_MAX_MEMORY)) {\n"
+                 << "    N_blocks = HILA_rv_blocks_;\n"
+                 << "    HILA_rv_ncopies_ = N_blocks * N_threads;\n"
+                 << "}\n}\n";
+        }
     }
 
     // check if contains outside of kernel lambdas, and generate templates for them.. (lambdas dont
@@ -543,7 +578,8 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             // code << "gpu_set_zero(dev_" << r.reduction_name << ", N_blocks);\n";
         }
         if (r.reduction_type == reduction::PRODUCT) {
-            code << "gpu_set_value(dev_" << r.reduction_name << ", 1, N_blocks);\n";
+            code << "gpu_set_value(dev_" << r.reduction_name << ", static_cast<" << r.type
+                 << ">(1), N_blocks);\n";
         }
     }
 
@@ -558,9 +594,10 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             std::stringstream array_size; // keep size expression in string
 
             if (loop_has_reductionvector_blocks) {
-                code << "// Create reduction array with (N_blocks * N_threads) parallel "
-                        "reductions\n";
-                array_size << '(' << ar.size_expr << ") * N_threads * N_blocks";
+                code << "// Create reduction array with HILA_rv_ncopies_ (N_blocks * N_threads) "
+                        "parallel reductions, or a single one for atomics\n";
+                array_size << "(size_t)(" << ar.size_expr
+                           << ") * (HILA_rv_ncopies_ > 0 ? HILA_rv_ncopies_ : 1)";
 
             } else {
                 code << "// Create reduction array - using atomicAdd for accumulation\n";
@@ -575,7 +612,8 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             }
 
             if (ar.reduction_type == reduction::PRODUCT) {
-                code << "gpu_set_value(" << ar.new_name << ", 1, " << array_size.str() << ");\n";
+                code << "gpu_set_value(" << ar.new_name << ", static_cast<" << ar.element_type
+                     << ">(1), " << array_size.str() << ");\n";
             }
 
             code << "check_device_error(\"allocate_reduction\");\n";
@@ -631,12 +669,22 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
     int i = 0;
     for (field_info &l : field_info_list) {
 
+        if (l.is_loop_local_ref) {
+            // a field with a loop local index, e.g. U[mu]: pass all fields it can be, the
+            // storage is selected in the kernel
+            for (const std::string &name : l.outside_loop_names()) {
+                kernel << ", const field_storage<" << l.element_type << " > " << name;
+                kernel_launch += ", " + name + ".fs->payload";
+            }
+            continue;
+        }
+
         kernel << ", ";
         kernel_launch += ", ";
 
         if (!l.is_written)
             kernel << "const ";
-        kernel << "field_storage" << l.type_template << " " << l.new_name;
+        kernel << "field_storage<" << l.element_type << " > " << l.new_name;
         kernel_launch += l.new_name + ".fs->payload";
         i++;
     }
@@ -774,106 +822,37 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             for (bracket_ref_t &br : ar.refs) {
                 loopBuf.replace(br.BASE, ar.new_name);
             }
-
         } else {
 
             // Finally, we have reductionvector here
-            // substute here a[i] += b;
-            // if not reductionvector blocks, substitute with atomicAdd(&a[i],b);
-            // with blocks, each thread adds to its own histogram
+            // substute here a[i] += b  ->  hila_rv_accessor<T>{a, ncopies, thread}[i] += b
+            // The accessor (gpu_templated_ops.h) adds to the thread's own copy if
+            // HILA_rv_ncopies_ > 0, otherwise it uses atomic operations.
 
-            // pass also size here
             kernel_launch += ", " + ar.new_name;
             kernel << ", " << ar.element_type << " * RESTRICT " << ar.new_name;
 
-            // kernel variable name for size of array
-            std::string array_size_varname;
-            if (loop_has_reductionvector_blocks) {
-                // in this case need to pass the size of the vector (original!) to the kernel
-                array_size_varname = ar.new_name + "_size";
-
-                kernel_launch += ", " + ar.size_expr;
-                kernel << ", const int " << array_size_varname;
-            }
-
-
             for (bracket_ref_t &br : ar.refs) {
-                // change the name
-                loopBuf.replace(br.BASE, ar.new_name);
 
-                SourceLocation oploc, beginloc, endloc;
-                beginloc = br.assign_stmt->getSourceRange().getBegin();
-                endloc = getSourceLocationAtEndOfRange(br.assign_stmt->getSourceRange());
-
-                CXXOperatorCallExpr *OP = dyn_cast<CXXOperatorCallExpr>(br.assign_stmt);
-                if (OP && OP->isAssignmentOp()) {
-                    oploc = OP->getOperatorLoc();
-
-                } else if (CompoundAssignOperator *CAO =
-                               dyn_cast<CompoundAssignOperator>(br.assign_stmt)) {
-                    oploc = CAO->getOperatorLoc();
-
-                } else {
-                    llvm::errs() << "hilapp internal error: vector reduction op in "
-                                    "codegen_gpu\n";
-                    exit(1);
+                if (!dyn_cast<CompoundAssignOperator>(br.assign_stmt)) {
+                    CXXOperatorCallExpr *OP = dyn_cast<CXXOperatorCallExpr>(br.assign_stmt);
+                    if (!OP || !OP->isAssignmentOp()) {
+                        llvm::errs() << "hilapp internal error: vector reduction op in "
+                                        "codegen_gpu\n";
+                        exit(1);
+                    }
                 }
 
-                if (!loop_has_reductionvector_blocks) {
-                    // in this case do atomic ops
-
-                    loopBuf.replace(SourceRange(oploc, oploc.getLocWithOffset(1)), ",");
-
-                    if (ar.reduction_type == reduction::SUM) {
-
-                        // Cuda has a bug where double atomicAdd is not defined for
-                        // capability < 6.0, but you nevertheless cannot use the name.
-                        // use slightly modified name
-                        if (ar.element_type == "double")
-                            loopBuf.insert(beginloc, "atomic_Add(&", true);
-                        else
-                            loopBuf.insert(beginloc, "atomicAdd(&", true);
-
-                    } else {
-                        loopBuf.insert(beginloc, "atomicMultiply(&", true);
-                    }
-
-                    loopBuf.insert_after(endloc, ")", false);
-
-                } else {
-                    // Now each thread writes to its own array section.
-                    // give thread offset to the index
-                    // Here we change expr of type
-                    //    s[ind] += val
-                    // to
-                    //    new_name[static_cast<int>(ind)*N_threads_total + thread_idx] += val
-                    // static cast is added if the type of the index is not of int type
-
-                    // Now have to be careful not to insert on the index variable "area",
-                    // go in front of it
-
-                    SourceLocation l =
-                        br.Idx.at(0)->getSourceRange().getBegin().getLocWithOffset(-1);
-                    // get the char there, most likely '['
-                    std::string replstr = loopBuf.get(l, 1);
-
-                    if (br.Idx.at(0)->getType().getTypePtr()->isIntegerType()) {
-                        replstr.append("( ");
-                    } else {
-                        replstr.append("static_cast<int>( ");
-                    }
-                    int idx = loopBuf.get_index(l);
-
-                    loopBuf.replace(idx, idx, replstr);
-
-                    // HILA_thread_id is defined in kernel start below
-                    l = getSourceLocationAtEndOfRange(br.Idx.at(0)->getSourceRange())
-                            .getLocWithOffset(1);
-
-                    loopBuf.insert(l, " )*N_threads*gridDim.x + HILA_thread_id");
-                }
+                loopBuf.replace(br.BASE, "hila_rv_accessor<" + ar.element_type + ">{" +
+                                             ar.new_name +
+                                             ", HILA_rv_ncopies_, (unsigned)HILA_thread_id}");
             }
         }
+    }
+
+    if (loop_has_reductionvector) {
+        kernel_launch += ", HILA_rv_ncopies_";
+        kernel << ", const unsigned HILA_rv_ncopies_";
     }
 
     // // change the references to field expressions in the body
@@ -926,7 +905,8 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
     // First, reset philox loop counter
 
     if (loop_info.contains_random) {
-        kernel << "// philox_setup_loopcount calls __syncthreads(); must be called by all threads\n";
+        kernel
+            << "// philox_setup_loopcount calls __syncthreads(); must be called by all threads\n";
         kernel << "hila::philox_setup_loopcount(HILA_philox_loop_counter);\n";
     }
 
@@ -946,8 +926,7 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
         // use long long type (64 bits) just in case to avoid wrapping
         // the iteration will stop on the
         kernel << "for (long long HILA_idx_l_ = " << looping_var
-               << "; HILA_idx_l_ < _hila_loop_end; HILA_idx_l_ += N_threads * "
-               << thread_block_number << ") {\n"
+               << "; HILA_idx_l_ < _hila_loop_end; HILA_idx_l_ += N_threads * gridDim.x) {\n"
                << looping_var << " = HILA_idx_l_;\n";
     }
 
@@ -965,7 +944,8 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
         if (l.is_read_nb)
             any_read_nb = true;
 
-    if ((layout_on_the_fly && (any_read_nb || parity_check)) || has_deep_refs())
+    const bool have_site = (layout_on_the_fly && (any_read_nb || parity_check)) || has_deep_refs();
+    if (have_site)
         kernel << "const hila::layout_site HILA_site_ = hila_dev_site(" << looping_var << ");\n";
 
     if (parity_check) {
@@ -975,8 +955,8 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
 
     // index of deep halo ref X + k*dir
     auto deep_index = [&](const dir_ptr &d) -> std::string {
-        return "hila_dev_neighbour_offset(HILA_site_, " + deep_dir_string(d, loopBuf, true) +
-               ", " + std::to_string(d.deep_k) + ")";
+        return "hila_dev_neighbour_offset(HILA_site_, " + deep_dir_string(d, loopBuf, true) + ", " +
+               std::to_string(d.deep_k) + ")";
     };
 
     // expression for the index of the neighbour of fieldname to direction dirname
@@ -990,6 +970,72 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
 
     // Create temporary field element variables
     for (field_info &l : field_info_list) {
+
+        if (l.is_loop_local_ref && l.ref_idx_set.empty()) {
+            // the index has no possible values, the references are never executed 
+            for (field_ref *ref : l.ref_list)
+                loopBuf.replace(ref->fullExpr, l.element_type + "()");
+            continue;
+        }
+
+        if (l.is_loop_local_ref) {
+            // The field depends on a loop local variable, e.g. U[mu]: select the storage of the
+            // field with the value of the index for each reference, see hila::select_storage().
+            // There are no temporaries. Not written to.
+            std::string values, storages;
+            for (int64_t v : l.ref_idx_set)
+                values += (values.empty() ? "" : ", ") + std::to_string(v);
+            for (const std::string &name : l.outside_loop_names())
+                storages += ", " + name;
+            auto storage_of = [&](const field_ref *ref) {
+                return "hila::select_storage<" + values + ">(static_cast<int64_t>(" +
+                       loopBuf.get(ref->ref_index->getSourceRange()) + ")" + storages + ")";
+            };
+
+            // the references read into arrays at the start of the kernel, see
+            // preload_loop_local_refs(). Faster if the loops over the index are unrolled
+            std::set<const field_ref *> preloaded;
+#ifdef FETCH_FIELD_REFS_LOOP_LOCAL
+            preloaded = preload_loop_local_refs(
+                l, kernel, loopBuf, looping_var,
+                [](const std::string &name, const std::string &index) {
+                    return name + ".get(" + index + ", _dev_field_alloc_size)";
+                },
+                nb_index, have_site);
+#endif
+
+            for (dir_ptr &d : l.dir_list) {
+                std::string dirname;
+                if (d.deep_k == 0) {
+                    if (d.is_constant_direction)
+                        dirname = d.direxpr_s; // orig. string
+                    else
+                        dirname = mapped_dir_name(loopBuf, d);
+                }
+                for (field_ref *ref : d.ref_list) {
+                    if (preloaded.count(ref) > 0)
+                        continue;
+                    const std::string storage = storage_of(ref);
+                    std::string val;
+                    if (d.deep_k > 0)
+                        val = bc_nb_value(
+                            l, storage + ".get(" + deep_index(d) + ", _dev_field_alloc_size)",
+                            deep_dir_string(d, loopBuf, true), d.deep_k, have_site);
+                    else
+                        val = bc_nb_value(l,
+                                          storage + ".get(" + nb_index(storage, dirname) +
+                                              ", _dev_field_alloc_size)",
+                                          dirname, 1, have_site);
+                    loopBuf.replace(ref->fullExpr, val);
+                }
+            }
+            for (field_ref *ref : l.ref_list)
+                if (!ref->is_direction && preloaded.count(ref) == 0)
+                    loopBuf.replace(ref->fullExpr, storage_of(ref) + ".get(" + looping_var +
+                                                       ", _dev_field_alloc_size)");
+            continue;
+        }
+
         if (l.is_read_nb) {
             // this field is nn-read
             if (!l.is_loop_local_dir) {
@@ -997,10 +1043,14 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
                 for (dir_ptr &d : l.dir_list) {
                     if (d.deep_k > 0) {
                         kernel << "const " << l.element_type << " " << d.name_with_dir << " = "
-                               << l.new_name << ".get(" << deep_index(d)
-                               << ", _dev_field_alloc_size);\n";
+                               << bc_nb_value(l,
+                                              l.new_name + ".get(" + deep_index(d) +
+                                                  ", _dev_field_alloc_size)",
+                                              deep_dir_string(d, loopBuf, true), d.deep_k,
+                                              have_site)
+                               << ";\n";
                         for (field_ref *ref : d.ref_list)
-                            loopBuf.replace(ref->fullExpr, d.name_with_dir);
+                            replace_field_ref(loopBuf, ref, d.name_with_dir);
                         continue;
                     }
 
@@ -1008,9 +1058,7 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
                     if (d.is_constant_direction)
                         dirname = d.direxpr_s; // orig. string
                     else
-                        dirname = remove_X(
-                            loopBuf.get(d.parityExpr->getSourceRange())); // mapped name was
-                                                                          // get_stmt_str(d.e);
+                        dirname = mapped_dir_name(loopBuf, d);
 
                     // Check if the Direction is a variable. These have been renamed.
                     // for ( var_info & vi : var_info_list) for ( var_ref & vr : vi.refs
@@ -1020,12 +1068,15 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
 
                     // Create the temp variable and call the getter
                     kernel << "const " << l.element_type << " " << d.name_with_dir << " = "
-                           << l.new_name << ".get(" << nb_index(l.new_name, dirname)
-                           << ", _dev_field_alloc_size);\n";
+                           << bc_nb_value(l,
+                                          l.new_name + ".get(" + nb_index(l.new_name, dirname) +
+                                              ", _dev_field_alloc_size)",
+                                          dirname, 1, have_site)
+                           << ";\n";
 
                     // and replace references in loop body
                     for (field_ref *ref : d.ref_list) {
-                        loopBuf.replace(ref->fullExpr, d.name_with_dir);
+                        replace_field_ref(loopBuf, ref, d.name_with_dir);
                     }
                 }
             } else {
@@ -1043,26 +1094,33 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
                 kernel << l.element_type << ' ' << loop_array_name << "[NDIRS];\n";
                 kernel << "for (int HILA_dir_ = 0; HILA_dir_ < NDIRS; "
                           "++HILA_dir_) {\n"
-                       << loop_array_name << "[HILA_dir_] = " << l.new_name << ".get("
-                       << nb_index(l.new_name, "HILA_dir_") << ", _dev_field_alloc_size);\n}\n";
+                       << loop_array_name << "[HILA_dir_] = "
+                       << bc_nb_value(l,
+                                      l.new_name + ".get(" + nb_index(l.new_name, "HILA_dir_") +
+                                          ", _dev_field_alloc_size)",
+                                      "HILA_dir_", 1, have_site)
+                       << ";\n}\n";
 
                 // and replace references in loop body
                 for (dir_ptr &d : l.dir_list) {
                     if (d.deep_k > 0) {
                         for (field_ref *ref : d.ref_list)
-                            loopBuf.replace(ref->fullExpr, l.new_name + ".get(" + deep_index(d) +
-                                                               ", _dev_field_alloc_size)");
+                            replace_field_ref(loopBuf, ref,
+                                              bc_nb_value(l,
+                                                          l.new_name + ".get(" + deep_index(d) +
+                                                              ", _dev_field_alloc_size)",
+                                                          deep_dir_string(d, loopBuf, true),
+                                                          d.deep_k, have_site));
                         continue;
                     }
                     std::string dirname;
                     if (d.is_constant_direction)
                         dirname = d.direxpr_s; // orig. string
                     else
-                        dirname = remove_X(
-                            loopBuf.get(d.parityExpr->getSourceRange())); // mapped name was
+                        dirname = mapped_dir_name(loopBuf, d);
 
                     for (field_ref *ref : d.ref_list) {
-                        loopBuf.replace(ref->fullExpr, loop_array_name + "[" + dirname + "]");
+                        replace_field_ref(loopBuf, ref, loop_array_name + "[" + dirname + "]");
                     }
                 }
 
@@ -1072,29 +1130,38 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
                 for (dir_ptr &d : l.dir_list) {
                     if (d.deep_k > 0) {
                         for (field_ref *ref : d.ref_list)
-                            loopBuf.replace(ref->fullExpr, l.new_name + ".get(" + deep_index(d) +
-                                                               ", _dev_field_alloc_size)");
+                            replace_field_ref(loopBuf, ref,
+                                              bc_nb_value(l,
+                                                          l.new_name + ".get(" + deep_index(d) +
+                                                              ", _dev_field_alloc_size)",
+                                                          deep_dir_string(d, loopBuf, true),
+                                                          d.deep_k, have_site));
                         continue;
                     }
                     std::string dirname;
                     if (d.is_constant_direction)
                         dirname = d.direxpr_s; // orig. string
                     else
-                        dirname = remove_X(
-                            loopBuf.get(d.parityExpr->getSourceRange())); // mapped name was
+                        dirname = mapped_dir_name(loopBuf, d);
 
                     for (field_ref *ref : d.ref_list) {
-                        loopBuf.replace(ref->fullExpr, l.new_name + ".get(" +
-                                                           nb_index(l.new_name, dirname) +
-                                                           ", _dev_field_alloc_size)");
+                        replace_field_ref(loopBuf, ref,
+                                          bc_nb_value(l,
+                                                      l.new_name + ".get(" +
+                                                          nb_index(l.new_name, dirname) +
+                                                          ", _dev_field_alloc_size)",
+                                                      dirname, 1, have_site));
                     }
                 }
 #endif
             }
         }
 
+        // field written directly at assignments?
+        bool direct_write = field_direct_write(l);
+
         // TODO:
-        if (l.is_read_atX || (loop_info.has_conditional && l.is_written)) {
+        if (l.is_read_atX || (loop_info.has_conditional && l.is_written && !direct_write)) {
             // local read
             // if var is not changed mark const
             // NOTE: const here swaps some methods from non-const
@@ -1116,12 +1183,21 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             // and a var which is not read
             kernel << l.element_type << " " << l.loop_ref_name << ";\n";
             kernel << "// Initial value of var " << l.loop_ref_name << " not needed\n";
+            if (direct_write)
+                kernel << "// Var " << l.loop_ref_name << " written to field at assignments\n";
         }
 
         // and finally replace references in body
         for (field_ref *ref : l.ref_list)
             if (!ref->is_direction) {
-                loopBuf.replace(ref->fullExpr, l.loop_ref_name);
+                replace_field_ref(loopBuf, ref, l.loop_ref_name);
+                if (direct_write) {
+                    loopBuf.insert_after(
+                        getSourceLocationAtEndOfRange(ref->assignExpr->getSourceRange()),
+                        ", " + l.new_name + ".set(" + l.loop_ref_name + ", " + looping_var +
+                            ", _dev_field_alloc_size)",
+                        false);
+                }
             }
 
         // // First create temp variables fields gathered from a Direction
@@ -1150,6 +1226,9 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
 
     } // ends Field handling
 
+    // Field and X arguments of field function calls
+    replace_field_function_args(loopBuf);
+
     // if there are site selections, reset the selection flag to 0 at all sites
 
     for (selection_info &s : selection_info_list) {
@@ -1169,9 +1248,7 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
 
     // Call setters
     for (field_info &l : field_info_list)
-        if (l.is_written) {
-            std::string type_name = l.type_template;
-            type_name.erase(0, 1).erase(type_name.end() - 1, type_name.end());
+        if (l.is_written && !field_direct_write(l)) {
             kernel << l.new_name << ".set(" << l.loop_ref_name << ", " << looping_var
                    << ", _dev_field_alloc_size );\n";
         }
@@ -1332,53 +1409,56 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
     if (gpu_overlap_comm) {
         if (!gpu_ccl && !gpu_shmem) {
             for (field_info &l : field_info_list) {
-                // If neighbour references exist, communicate them
-                if (!l.is_loop_local_dir) {
-                    // "normal" dir references only here
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
-                            code << "_dir_mask_ |= " << l.new_name << ".start_communication("
-                                 << d.direxpr_s << ", " << loop_info.parity_str << ");\n";
+                for (const std::string &name : l.outside_loop_names()) {
+                    // If neighbour references exist, communicate them
+                    if (const auto dirs = gather_directions(l, name)) {
+                        // the directions to gather, see gather_directions()
+                        for (const auto &[dir, guard] : *dirs) {
+                            code << guard << "_dir_mask_ |= " << name << ".start_communication(" << dir
+                                 << ", " << loop_info.parity_str << ");\n";
                         }
-                } else {
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << "_dir_mask_ |= " << l.new_name << ".start_communication(HILA_dir_,"
-                         << loop_info.parity_str << ");\n}\n";
+                    } else {
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << "_dir_mask_ |= " << name << ".start_communication(HILA_dir_,"
+                             << loop_info.parity_str << ");\n}\n";
+                    }
                 }
             }
 
             // write wait gathers here also
             for (field_info &l : field_info_list) {
-                // If neighbour references exist, communicate them
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
-                            code << l.new_name << ".wait_gather(" << d.direxpr_s << ", "
-                                 << loop_info.parity_str << ");\n";
+                for (const std::string &name : l.outside_loop_names()) {
+                    // If neighbour references exist, communicate them
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
+                            code << guard << name << ".wait_gather(" << dir << ", " << loop_info.parity_str
+                                 << ");\n";
                         }
-                } else {
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << l.new_name << ".wait_gather(HILA_dir_," << loop_info.parity_str
-                         << ");\n}\n";
+                    } else {
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << name << ".wait_gather(HILA_dir_," << loop_info.parity_str
+                             << ");\n}\n";
+                    }
                 }
             }
             code << "if (_dir_mask_ != 0) {\n";
             // Wait for the communication to finish
             for (field_info &l : field_info_list) {
-                // If neighbour references exist, communicate them
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
-                            code << "    " << l.new_name << ".unpack_buffers(" << d.direxpr_s
-                                 << ", " << loop_info.parity_str << ", halo_stream);\n";
+                for (const std::string &name : l.outside_loop_names()) {
+                    // If neighbour references exist, communicate them
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
+                            code << "    " << guard << name << ".unpack_buffers(" << dir << ", "
+                                 << loop_info.parity_str << ", halo_stream);\n";
                         }
-                } else {
-                    code << "    for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << "    " << l.new_name << ".unpack_buffers(HILA_dir_,"
-                         << loop_info.parity_str << ", halo_stream);\n}\n";
+                    } else {
+                        code << "    for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << "    " << name << ".unpack_buffers(HILA_dir_,"
+                             << loop_info.parity_str << ", halo_stream);\n}\n";
+                    }
                 }
             }
             code << "}\n";
@@ -1394,7 +1474,7 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             }
 
             if (use_thread_blocks) {
-                code << "if (N_blocks > " << thread_block_number
+                code << "if (HILA_rv_ncopies_ > 0 && N_blocks > " << thread_block_number
                      << ") N_blocks = " << thread_block_number << ";\n";
             }
 
@@ -1405,29 +1485,29 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
         } else { // GPU_CCL with overlap
             bool code_generated = false;
             for (field_info &l : field_info_list) {
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
+                for (const std::string &name : l.outside_loop_names()) {
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
                             if (!code_generated) {
                                 code_generated = true;
                                 if (gpu_ccl)
                                     code << "gcclGroupStart();\n";
                             }
 
-                            code << "_dir_mask_ |= " << l.new_name << ".stream_gather("
-                                 << d.direxpr_s << ", " << loop_info.parity_str
-                                 << ", halo_stream);\n";
+                            code << guard << "_dir_mask_ |= " << name << ".stream_gather(" << dir << ", "
+                                 << loop_info.parity_str << ", halo_stream);\n";
                         }
-                } else {
-                    if (!code_generated) {
-                        code_generated = true;
-                        if (gpu_ccl)
-                            code << "gcclGroupStart();\n";
+                    } else {
+                        if (!code_generated) {
+                            code_generated = true;
+                            if (gpu_ccl)
+                                code << "gcclGroupStart();\n";
+                        }
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << "_dir_mask_ |= " << name << ".stream_gather(HILA_dir_,"
+                             << loop_info.parity_str << ", halo_stream);\n}\n";
                     }
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << "_dir_mask_ |= " << l.new_name << ".stream_gather(HILA_dir_,"
-                         << loop_info.parity_str << ", halo_stream);\n}\n";
                 }
             }
             if (code_generated) {
@@ -1435,22 +1515,24 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
                     code << "gcclGroupEnd();\n";
                 if (gpu_shmem) {
                     code << "nvshmemx_quiet_on_stream(halo_stream);\n";
-                    code << "nvshmemx_barrier_all_on_stream(halo_stream);\n";
+                    // no barrier_all: the put-with-signal / signal-wait pair in
+                    // field_comm.h gives per-neighbour completion
                 }
             }
             for (field_info &l : field_info_list) {
-                if (!l.is_loop_local_dir) {
-                    for (dir_ptr &d : l.dir_list)
-                        if (d.count > 0) {
+                for (const std::string &name : l.outside_loop_names()) {
+                    if (const auto dirs = gather_directions(l, name)) {
+                        for (const auto &[dir, guard] : *dirs) {
 
-                            code << l.new_name << ".unpack_buffers(" << d.direxpr_s << ", "
+                            code << guard << name << ".unpack_buffers(" << dir << ", "
                                  << loop_info.parity_str << ", halo_stream);\n";
                         }
-                } else {
-                    code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
-                            "++HILA_dir_) {\n"
-                         << l.new_name << ".unpack_buffers(HILA_dir_," << loop_info.parity_str
-                         << ", halo_stream);\n}\n";
+                    } else {
+                        code << "for (Direction HILA_dir_ = (Direction)0; HILA_dir_ < NDIRS; "
+                                "++HILA_dir_) {\n"
+                             << name << ".unpack_buffers(HILA_dir_," << loop_info.parity_str
+                             << ", halo_stream);\n}\n";
+                    }
                 }
             }
             code << "gpuEventRecord(halo_event, halo_stream);\n";
@@ -1465,7 +1547,7 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             }
 
             if (use_thread_blocks) {
-                code << "if (N_blocks > " << thread_block_number
+                code << "if (HILA_rv_ncopies_ > 0 && N_blocks > " << thread_block_number
                      << ") N_blocks = " << thread_block_number << ";\n";
             }
             code << "    " << kernel_launch << "}\n";
@@ -1491,15 +1573,10 @@ std::string TopLevelVisitor::generate_code_gpu(Stmt *S, bool semicolon_at_end, s
             code << "{\n";
             code << ar.element_type << "* a_v__tmp = new " << ar.element_type << "[" << ar.size_expr
                  << "];\n";
-            if (loop_has_reductionvector_blocks) {
-                // there are now N_blocks * loop_blocks -- reduce these
-                // (code in hila_gpu.cpp)
-
-                code << "   sum_blocked_vectorreduction(" << ar.new_name << ", " << "a_v__tmp"
-                     << ", " << ar.size_expr << ", N_blocks * N_threads);\n";
-
-                // after this the data can be collected from the array as in non-blocked reduction!
-            }
+            // sum the HILA_rv_ncopies_ copies, or just copy the data if 0
+            // (code in gpu_templated_ops.h)
+            code << "   sum_blocked_vectorreduction(" << ar.new_name << ", " << "a_v__tmp"
+                 << ", " << ar.size_expr << ", HILA_rv_ncopies_);\n";
 
             // code << "{\nstd::vector<" << ar.element_type << "> a_v__tmp(" << ar.size_expr <<
             // ");\n";

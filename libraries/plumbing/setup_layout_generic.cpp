@@ -177,10 +177,10 @@ void lattice_struct::setup_layout() {
             else
                 hila::out0 << nodesiz[dir];
         }
-        int ns = 1;
+        int64_t ns = 1;
         foralldir(dir) ns *= nodesiz[dir];
         if (ghost_slices > 0) {
-            int ns2 = ns * (nodesiz[mdir] - 1) / nodesiz[mdir];
+            int64_t ns2 = ns * (nodesiz[mdir] - 1) / nodesiz[mdir];
             hila::out0 << "  =  " << ns2 << " - " << ns << '\n';
         } else {
             hila::out0 << "  =  " << ns << '\n';

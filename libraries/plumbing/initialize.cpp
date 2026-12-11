@@ -216,9 +216,6 @@ void hila::initialize(int argc, char **argv) {
 #ifndef EVEN_SITES_FIRST
         hila::out0 << "=0";
 #endif
-#ifdef SPECIAL_BOUNDARY_CONDITIONS
-        hila::out0 << " SPECIAL_BOUNDARY_CONDITIONS";
-#endif
         hila::out0 << '\n';
 
         hila::timestamp("Starting");
@@ -265,11 +262,18 @@ void hila::initialize(int argc, char **argv) {
     hila::out0 << "Not using GPU_AWARE_COMM\n";
 #endif
 
+    // overlap stream mode and, under NVSHMEM, the selected halo path
+    if_rank0 () {
+        hila::report_overlap_config(hila::out);
+    }
+
 #if !defined(GPU_VECTOR_REDUCTION_THREAD_BLOCKS) || GPU_VECTOR_REDUCTION_THREAD_BLOCKS <= 0
     hila::out0 << "ReductionVector with atomic operations (GPU_VECTOR_REDUCTION_THREAD_BLOCKS=0)\n";
 #else
     hila::out0 << "ReductionVector with " << GPU_VECTOR_REDUCTION_THREAD_BLOCKS
-               << " thread blocks\n";
+               << " thread blocks, atomic operations if the copies exceed "
+               << (GPU_VECTOR_REDUCTION_MAX_MEMORY) / (1024 * 1024)
+               << " MB (GPU_VECTOR_REDUCTION_MAX_MEMORY)\n";
 #endif
 
     if (!hila::check_input)

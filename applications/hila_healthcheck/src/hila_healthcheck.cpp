@@ -11,6 +11,22 @@
 // unistd.h needed for isatty()
 #include <unistd.h>
 
+// Default boundary condition of an element type through the trait:
+// all Field<Vector<5, double>> are antiperiodic in y (see test_boundary_conditions())
+// Antiperiodic b.c. is not implemented for vectorizable types in vectorized (AVX) builds
+#if !defined(VECTORIZED)
+#define HC_TEST_ANTIPERIODIC
+#endif
+
+#if NDIM > 1 && defined(HC_TEST_ANTIPERIODIC)
+namespace hila {
+template <>
+struct default_boundary_condition<Vector<5, double>> {
+    using type = hila::antiperiodic<e_y>;
+};
+} // namespace hila
+#endif
+
 
 // report the result of the test -- TODO: nicer formatting?
 bool report_pass(std::string message, double eps, double limit) {
@@ -267,6 +283,31 @@ void test_reductions() {
         }
 
         report_pass("ReductionVector<int64_t>, sum " + hila::prettyprint(s), s, 1e-15);
+    }
+
+    {
+        // Large ReductionVectors: on GPUs these do not fit as per-thread copies
+        // (GPU_VECTOR_REDUCTION_MAX_MEMORY) and use atomic adds.  Size up to 2^20,
+        // and with all sites in one element (maximal atomic contention)
+        int64_t n = std::min<int64_t>(lattice.volume(), 1 << 20);
+        for (int64_t size : {n, n / 3 + 1, (int64_t)1}) {
+            ReductionVector<Complex<double>> rv(size);
+            ReductionVector<int64_t> rc(size);
+            onsites (ALL) {
+                int64_t idx = SiteIndex(X.coordinates()).value % size;
+                rv[idx] += Complex<double>(1, idx);
+                rc[idx] += 1;
+            }
+            int64_t err = 0;
+            for (int64_t i = 0; i < size; i++) {
+                int64_t expect = lattice.volume() / size + (i < lattice.volume() % size ? 1 : 0);
+                if (rc[i] != expect || rv[i] != Complex<double>(expect, expect * i))
+                    err++;
+            }
+            report_pass("Large ReductionVector, size " + hila::prettyprint(size) +
+                            ", wrong elements " + hila::prettyprint(err),
+                        err, 1e-15);
+        }
     }
 
     {
@@ -566,6 +607,328 @@ void test_shift() {
  * @brief Test subvolume operations
  *
  */
+/**
+ * @brief Test boundary conditions, Field<T, BC>
+ * @details Neighbour access f[X+d] across the boundary to all directions, for several element
+ * types and b.c.s, with a periodic field read in the same loop.  Constant directions and
+ * loop-local directions use different generated code, test both.
+ */
+template <typename T, typename B>
+double bc_neighbour_error(const T &unit) {
+
+    CoordinateVector mult;
+    foralldir (d)
+        mult[d] = 1 + 13 * (int)d;
+
+    Field<T, B> f, g;
+    Field<T, hila::periodic> p;
+    f[ALL] = (1.0 + X.coordinates().dot(mult)) * unit;
+    p[ALL] = f[X];
+
+    double err = 0;
+    for (Direction d = e_x; d < NDIRS; ++d) {
+        g[ALL] = f[X + d] + p[X + d];
+
+        Direction ad = abs(d);
+        CoordinateVector dv = 0;
+        dv[ad] = is_up_dir(d) ? 1 : -1;
+        int L = lattice.size(ad);
+        bool ap = (B::kind(d) == hila::bc::ANTIPERIODIC);
+
+        onsites (ALL) {
+            CoordinateVector c = X.coordinates() + dv;
+            double sign = 1;
+            if (c[ad] < 0 || c[ad] >= L) {
+                c[ad] = (c[ad] + L) % L;
+                if (ap)
+                    sign = -1;
+            }
+            // f with b.c. B, p periodic
+            err += squarenorm(g[X] - (sign + 1) * (1.0 + c.dot(mult)) * unit);
+        }
+    }
+
+    // loop-local direction: the sum of the neighbours to all directions
+    Field<T> sum, expect;
+    sum[ALL] = 0;
+    onsites (ALL) {
+        for (Direction d = e_x; d < NDIRS; ++d)
+            sum[X] += f[X + d];
+    }
+    expect[ALL] = 0;
+    for (Direction d = e_x; d < NDIRS; ++d) {
+        Direction ad = abs(d);
+        CoordinateVector dv = 0;
+        dv[ad] = is_up_dir(d) ? 1 : -1;
+        int L = lattice.size(ad);
+        bool ap = (B::kind(d) == hila::bc::ANTIPERIODIC);
+        onsites (ALL) {
+            CoordinateVector c = X.coordinates() + dv;
+            double sign = 1;
+            if (c[ad] < 0 || c[ad] >= L) {
+                c[ad] = (c[ad] + L) % L;
+                if (ap)
+                    sign = -1;
+            }
+            expect[X] += sign * (1.0 + c.dot(mult)) * unit;
+        }
+    }
+    onsites (ALL)
+        err += squarenorm(sum[X] - expect[X]);
+
+    return err / lattice.volume();
+}
+
+/**
+ * @brief Neighbour access of a Field selected with a loop-local index, F[mu][X+d] with mu
+ * defined inside the site loop, with b.c. B.  Compared with the same accesses with a loop
+ * extern index.  Constant, loop-local and index-dependent directions use different code.
+ */
+#if !defined(VECTORIZED)
+template <typename B>
+double bc_loop_local_index_error() {
+
+    Field<double, B> F[NDIM];
+    foralldir (mu) {
+        F[mu][ALL] = 1.0 + 1000 * (int)mu;
+        foralldir (d)
+            F[mu][ALL] += (1 + 13 * (int)d) * X.coordinate(d);
+    }
+
+    // reference: the index mu is loop extern
+    Field<double> ref_x = 0, ref_c = 0, ref_mu = 0, ref_d = 0;
+    foralldir (mu) {
+        ref_x[ALL] += F[mu][X];
+        ref_c[ALL] += F[mu][X + e_x] + F[mu][X - e_x];
+        ref_mu[ALL] += F[mu][X + mu] - F[mu][X - mu];
+        for (Direction d = e_x; d < NDIRS; ++d)
+            ref_d[ALL] += (int)mu * F[mu][X + d];
+    }
+
+    Field<double> s_x, s_c, s_mu, s_d;
+    onsites (ALL) {
+        double a = 0, b = 0, c = 0, e = 0;
+        foralldir (mu) {
+            a += F[mu][X];
+            b += F[mu][X + e_x] + F[mu][X - e_x];
+            c += F[mu][X + mu] - F[mu][X - mu];
+            for (Direction d = e_x; d < NDIRS; ++d)
+                e += (int)mu * F[mu][X + d];
+        }
+        s_x[X] = a;
+        s_c[X] = b;
+        s_mu[X] = c;
+        s_d[X] = e;
+    }
+
+    return ((s_x - ref_x).squarenorm() + (s_c - ref_c).squarenorm() +
+            (s_mu - ref_mu).squarenorm() + (s_d - ref_d).squarenorm()) /
+           lattice.volume();
+}
+#endif
+
+/**
+ * @brief Fields selected with a loop local index, U[mu][X + nu] with mu, nu defined inside the site
+ * loop, and gathers which depend on variables defined outside the loop (conditional gathers, see
+ * the hilapp documentation). Compared with the same computations with loop extern indices.
+ */
+void test_loop_local_index() {
+
+    Field<double> F[NDIM], G[NDIM];
+    foralldir (mu)
+        onsites (ALL)
+            F[mu][X] = hila::random();
+
+#if !defined(VECTORIZED)
+    // hilapp supports a loop local Field index only in non-vectorized targets
+    {
+        // plaquette-like: only the (field, direction) pairs used are gathered
+        Field<double> s = 0, r = 0;
+        onsites (ALL) {
+            foralldir (mu)
+                foralldir (nu)
+                    if (mu < nu)
+                        s[X] += F[mu][X] * F[nu][X + mu] - F[nu][X] * F[mu][X + nu];
+        }
+        foralldir (mu)
+            foralldir (nu)
+                if (mu < nu)
+                    r[ALL] = r[X] + F[mu][X] * F[nu][X + mu] - F[nu][X] * F[mu][X + nu];
+        report_pass("Loop local index, U[mu][X + nu] with mu < nu",
+                    (s - r).squarenorm() / lattice.volume(), 1e-20);
+    }
+
+    {
+        // gathers conditional on d1 defined outside the loop: F[d2] is not gathered in direction
+        // d1 for d2 == d1. The fields change between the loops, a halo left from an earlier
+        // gather would be stale
+        Field<double> s = 0, r = 0;
+        foralldir (mu)
+            G[mu] = F[mu];
+        foralldir (d1) {
+            onsites (ALL) {
+                foralldir (d2)
+                    if (d2 != d1)
+                        s[X] += F[d2][X + d1];
+            }
+            foralldir (mu)
+                F[mu][ALL] = F[mu][X] + 1;
+        }
+        foralldir (d1) {
+            foralldir (d2)
+                if (d2 != d1)
+                    r[ALL] = r[X] + G[d2][X + d1];
+            foralldir (mu)
+                G[mu][ALL] = G[mu][X] + 1;
+        }
+        report_pass("Loop local index, gathers conditional on a loop extern direction",
+                    (s - r).squarenorm() / lattice.volume(), 1e-20);
+    }
+
+#if NDIM > 1
+    {
+        // range based for over a list of directions, next to a loop whose bound is known only
+        // at run time (not related to the field indices)
+        const int n = lattice.size(e_x) / 2;
+        Field<double> s = 0, r = 0;
+        onsites (ALL) {
+            double t = 0;
+            for (int i = 0; i < n; i++)
+                t += i;
+            for (Direction d : {e_x, e_y})
+                s[X] += t * F[d][X - d];
+        }
+        const double t = 0.5 * n * (n - 1);
+        r[ALL] = t * (F[e_x][X - e_x] + F[e_y][X - e_y]);
+        report_pass("Loop local index, range based for over {e_x, e_y}",
+                    (s - r).squarenorm() / lattice.volume(), 1e-20);
+    }
+#endif
+#endif // !VECTORIZED
+
+    {
+        // gathers conditional on variables defined outside the loop, without a loop local index
+        Field<double> f, g, s = 0, r = 0;
+        onsites (ALL) {
+            f[X] = hila::random();
+            g[X] = hila::random();
+        }
+        Field<double> f2 = f, g2 = g;
+        for (int iter = 0; iter < 2; iter++) {
+            const bool odd = (iter == 1);
+            foralldir (d1) {
+                onsites (ALL) {
+                    if (d1 != e_x)
+                        s[X] += f[X + e_x];
+                    if (odd)
+                        s[X] += g[X - d1];
+                }
+                f[ALL] = f[X] + 1;
+                g[ALL] = g[X] + 1;
+            }
+            foralldir (d1) {
+                if (d1 != e_x)
+                    r[ALL] = r[X] + f2[X + e_x];
+                if (odd)
+                    r[ALL] = r[X] + g2[X - d1];
+                f2[ALL] = f2[X] + 1;
+                g2[ALL] = g2[X] + 1;
+            }
+        }
+        report_pass("Gathers conditional on loop extern variables, no loop local index",
+                    (s - r).squarenorm() / lattice.volume(), 1e-20);
+    }
+}
+
+void test_boundary_conditions() {
+
+    static_assert(std::is_same<Field<double>, Field<double, hila::periodic>>::value,
+                  "default b.c. should be periodic");
+
+    // element types can carry a default b.c.
+    struct ap_type {
+        using default_boundary_condition = hila::antiperiodic<e_x>;
+    };
+    static_assert(
+        std::is_same<hila::default_boundary_condition_t<ap_type>, hila::antiperiodic<e_x>>::value,
+        "T::default_boundary_condition not found");
+
+    report_pass("Periodic b.c., double", bc_neighbour_error<double, hila::periodic>(1.0), 1e-20);
+#if !defined(VECTORIZED)
+    // hilapp supports a loop-local Field index only in non-vectorized targets
+    report_pass("Periodic b.c., loop-local Field index F[mu][X+d]",
+                bc_loop_local_index_error<hila::periodic>(), 1e-20);
+#endif
+
+#ifdef HC_TEST_ANTIPERIODIC
+
+#if NDIM > 2
+    using ap_xz = hila::antiperiodic<e_x, e_z>;
+#else
+    using ap_xz = hila::antiperiodic<e_x>;
+#endif
+    static_assert(ap_xz::kind(e_x) == hila::bc::ANTIPERIODIC &&
+                      ap_xz::kind(e_x_down) == hila::bc::ANTIPERIODIC,
+                  "antiperiodic kind error");
+
+    // results of Field operations
+    {
+        Field<double, ap_xz> fa;
+        Field<double> fp;
+        static_assert(std::is_same<decltype(fa + fp), Field<double, ap_xz>>::value &&
+                          std::is_same<decltype(2.0 * fa), Field<double, ap_xz>>::value &&
+                          std::is_same<decltype(fp - 1.0), Field<double>>::value &&
+                          std::is_same<decltype(exp(fa)), Field<double, ap_xz>>::value,
+                      "b.c. of Field operation results");
+        static_assert(!std::is_convertible<Field<double, ap_xz>, Field<double>>::value,
+                      "conversion between b.c.s must be explicit");
+
+        fa[ALL] = X.coordinate(e_x);
+        Field<double> fc(fa); // explicit conversion copies the values
+        fp = fa;              // so does assignment
+        report_pass("Field<T, BC> conversion and assignment", (fc == fa && fp == fa) ? 0 : 1,
+                    1e-10);
+    }
+
+    report_pass("Antiperiodic b.c. " + ap_xz::name() + ", double",
+                bc_neighbour_error<double, ap_xz>(1.0), 1e-20);
+    report_pass("Antiperiodic b.c. " + ap_xz::name() + ", Complex<double>",
+                bc_neighbour_error<Complex<double>, ap_xz>(Complex<double>(1, 2)), 1e-20);
+    report_pass("Antiperiodic b.c. " + ap_xz::name() + ", loop-local Field index F[mu][X+d]",
+                bc_loop_local_index_error<ap_xz>(), 1e-20);
+
+#if NDIM > 1
+    // default b.c. of Vector<5,double> is set at the top of this file
+    {
+        using V5 = Vector<5, double>;
+        static_assert(std::is_same<Field<V5>, Field<V5, hila::antiperiodic<e_y>>>::value,
+                      "default_boundary_condition specialization not used");
+        V5 unit;
+        for (int i = 0; i < 5; i++)
+            unit[i] = i + 1;
+        report_pass("Default b.c. of the element type, antiperiodic(y), Vector<5,double>",
+                    bc_neighbour_error<V5, hila::default_boundary_condition_t<V5>>(unit), 1e-20);
+    }
+#endif
+
+    // shift by the lattice size: -f to antiperiodic directions, f to periodic
+    {
+        Field<double, ap_xz> f;
+        f[ALL] = 1.0 + X.coordinate(e_x) + 3 * X.coordinate(e_y);
+        double err = 0;
+        foralldir (d) {
+            CoordinateVector v = 0;
+            v[d] = lattice.size(d);
+            auto s = f.shift(v);
+            double sign = (ap_xz::kind(d) == hila::bc::ANTIPERIODIC) ? -1 : 1;
+            onsites (ALL)
+                err += squarenorm(s[X] - sign * f[X]);
+        }
+        report_pass("shift() across antiperiodic boundary", err, 1e-20);
+    }
+#endif
+}
+
 void test_subvolumes() {
 
     bool ok = true;
@@ -645,6 +1008,131 @@ void test_subvolumes() {
                 report_pass("slice content", pass == false, 1e-2);
             }
         }
+}
+
+/**
+ * @brief Test Field projections
+ * @details Compare get_projection() and write_projection_binary() with a reference
+ * computed with ReductionVector, for all sets of projected directions, for the
+ * full lattice and for a subvolume.
+ */
+void test_projection() {
+
+    Field<Complex<double>> f;
+    f.gaussian_random();
+
+    // subvolume corners
+    CoordinateVector smin, smax;
+    foralldir (d) {
+        smin[d] = hila::random() * lattice.size(d) / 2;
+        smax[d] = smin[d] + 1 + hila::random() * (lattice.size(d) - smin[d] - 1);
+    }
+    hila::broadcast2(smin, smax);
+
+    double maxerr_bin = 0;
+
+    for (int mask = 1; mask < (1 << NDIM); mask++) {
+        std::vector<Direction> dirs;
+        std::string dirname;
+        foralldir (d) {
+            if (mask & (1 << d)) {
+                dirs.push_back(d);
+                dirname += hila::prettyprint(d) + ' ';
+            }
+        }
+
+        double maxerr = 0;
+        for (int sub = 0; sub < 2; sub++) {
+            CoordinateVector cmin = 0, cmax = lattice.size();
+            cmax.asArray() -= 1;
+            if (sub) {
+                cmin = smin;
+                cmax = smax;
+            }
+
+            // Reference: checksums over all sites, which need no memory proportional to the
+            // projection size (lattice may be large):
+            //   total sum, and sum with a phase exp(i a idx) depending on the projection index.
+            // Errors are relative to the sum of |f|.
+            CoordinateVector stride = 0;
+            int64_t n = 1;
+            foralldir (d) {
+                if (!(mask & (1 << d))) {
+                    stride[d] = n;
+                    n *= cmax[d] - cmin[d] + 1;
+                }
+            }
+            constexpr double phase_a = 0.7310585786300049;
+            Reduction<Complex<double>> ref_sum = 0, ref_phase = 0;
+            Reduction<double> ref_abs = 0;
+            ref_sum.delayed();
+            ref_phase.delayed();
+            ref_abs.delayed();
+            onsites (ALL) {
+                CoordinateVector c = X.coordinates();
+                bool inside = true;
+                int64_t idx = 0;
+                foralldir (d) {
+                    if (c[d] < cmin[d] || c[d] > cmax[d])
+                        inside = false;
+                    idx += (c[d] - cmin[d]) * stride[d];
+                }
+                if (inside) {
+                    ref_sum += f[X];
+                    ref_phase += f[X] * expi(phase_a * idx);
+                    ref_abs += abs(f[X]);
+                }
+            }
+            ref_sum.reduce();
+            ref_phase.reduce();
+            ref_abs.reduce();
+
+            auto p = f.get_projection(dirs, cmin, cmax);
+            // the result must be the same in every evaluation (no atomics on GPUs)
+            auto p2 = f.get_projection(dirs, cmin, cmax);
+
+            if_rank0 () {
+                if (p.size() != n || p2 != p) {
+                    maxerr = 1;
+                } else {
+                    Complex<double> psum = 0, pphase = 0;
+                    for (int64_t i = 0; i < n; i++) {
+                        psum += p[i];
+                        pphase += p[i] * expi(phase_a * i);
+                    }
+                    double norm = 1 + ref_abs.value();
+                    maxerr = std::max(maxerr, abs(psum - ref_sum.value()) / norm);
+                    maxerr = std::max(maxerr, abs(pphase - ref_phase.value()) / norm);
+                }
+            }
+
+            // binary writer, read back on rank 0
+            if (sub == 1 && mask == (1 << (NDIM - 1))) {
+                std::string fname = "projection_test.dat";
+                f.write_projection_binary(fname, dirs, cmin, cmax);
+                if_rank0 () {
+                    std::ifstream in(fname, std::ios::binary);
+                    std::vector<Complex<double>> b(n);
+                    in.read((char *)b.data(), n * sizeof(Complex<double>));
+                    if (!in || in.peek() != EOF || p.size() != n) {
+                        maxerr_bin = 1;
+                    } else {
+                        // compare with get_projection, checked above
+                        for (int64_t i = 0; i < n; i++)
+                            maxerr_bin = std::max(maxerr_bin, abs(b[i] - p[i]));
+                    }
+                    in.close();
+                    std::remove(fname.c_str());
+                }
+            }
+        }
+
+        hila::broadcast(maxerr);
+        report_pass("Projection over " + dirname, maxerr, 1e-10);
+    }
+
+    hila::broadcast(maxerr_bin);
+    report_pass("write_projection_binary", maxerr_bin, 1e-10);
 }
 
 /**
@@ -977,6 +1465,7 @@ void test_spectraldensity() {
     hila::k_binning b;
     b.k_max(M_PI * sqrt(1.0 * NDIM));
     b.bins(b.bins() - 1); // reduce the number of default bins by 1
+    b.k_round();
 
     // test std binning first
 
@@ -1308,7 +1797,7 @@ void test_clusters() {
     }
 
     {
-#if NDIM > 2 && !defined(VECTORIZED)
+#if NDIM > 2
 
         Field<int> m;
 
@@ -1331,7 +1820,9 @@ void test_clusters() {
             double sumsize =
                 fabs(cl[0].size() - (lattice.volume() / (lattice.size(e_x) * lattice.size(e_y)))) +
                 fabs(cl[1].size() - (lattice.volume() / (lattice.size(e_x) * lattice.size(e_z)))) +
-                fabs(cl[2].size() - 1 * 3 * 3);
+                fabs(cl[2].size() - 1 * 3 * 3 * (lattice.volume() / (lattice.size(e_x) *
+                                                                       lattice.size(e_y) *
+                                                                       lattice.size(e_z))));
             report_pass("Cluster test: cluster sizes ", sumsize, 1e-10);
 
             double types = abs(cl[0].type() - 1) + abs(cl[1].type() - 2) + abs(cl[2].type() - 3);
@@ -1409,6 +1900,262 @@ void test_clusters() {
 }
 //--------------------------------------------------------------------------------
 
+/// Reference cluster labels by label propagation: smallest SiteIndex value of the cluster,
+/// hila::Clusters::background_label for background sites.  Slow (iterates ~ cluster diameter
+/// times), but simple.
+template <typename T>
+Field<uint64_t> reference_cluster_labels(const Field<T> &type, T bg) {
+    Field<uint64_t> lab, nl;
+    onsites (ALL) {
+        if (type[X] != bg)
+            lab[X] = SiteIndex(X.coordinates()).value;
+        else
+            lab[X] = hila::Clusters::background_label;
+    }
+    int64_t changed;
+    do {
+        changed = 0;
+        onsites (ALL) {
+            uint64_t c = lab[X];
+            if (type[X] != bg) {
+                for (Direction d = e_x; d < NDIRS; ++d) {
+                    if (type[X + d] == type[X] && lab[X + d] < c)
+                        c = lab[X + d];
+                }
+            }
+            if (c < lab[X])
+                changed += 1;
+            nl[X] = c;
+        }
+        lab = nl;
+    } while (changed > 0);
+    return lab;
+}
+
+/// Reference labels of bond clusters: link[d][X] != 0 connects X and X+d
+/// (direction loops outside the site loops, link[d] with site loop d does not vectorize)
+Field<uint64_t> reference_link_cluster_labels(const VectorField<int> &link) {
+    Field<uint64_t> lab, nl;
+    Field<int> active = 0;
+    foralldir (d) {
+        onsites (ALL) {
+            if (link[d][X] != 0 || link[d][X - d] != 0)
+                active[X] = 1;
+        }
+    }
+    onsites (ALL) {
+        if (active[X] != 0)
+            lab[X] = SiteIndex(X.coordinates()).value;
+        else
+            lab[X] = hila::Clusters::background_label;
+    }
+    int64_t changed;
+    do {
+        nl = lab;
+        foralldir (d) {
+            onsites (ALL) {
+                uint64_t c = nl[X];
+                if (link[d][X] != 0 && lab[X + d] < c)
+                    c = lab[X + d];
+                if (link[d][X - d] != 0 && lab[X - d] < c)
+                    c = lab[X - d];
+                nl[X] = c;
+            }
+        }
+        changed = 0;
+        onsites (ALL) {
+            if (nl[X] < lab[X])
+                changed += 1;
+        }
+        lab = nl;
+    } while (changed > 0);
+    return lab;
+}
+
+/// compare cluster labels with the reference: number of differing sites, and check that
+/// the cluster list is consistent (number of clusters, total size)
+int64_t compare_cluster_labels(const hila::Clusters &cl, const Field<uint64_t> &ref) {
+    int64_t diff = 0, nroots = 0, nsites = 0;
+    const auto &lab = cl.get_labels();
+    onsites (ALL) {
+        if (lab[X] != ref[X])
+            diff += 1;
+        if (ref[X] == SiteIndex(X.coordinates()).value)
+            nroots += 1;
+        if (ref[X] != hila::Clusters::background_label)
+            nsites += 1;
+    }
+    int64_t total = 0;
+    for (size_t i = 0; i < cl.number(); i++)
+        total += cl[i].size();
+    if (cl.number() != nroots || total != nsites)
+        diff += 1;
+    return diff;
+}
+
+/**
+ * @brief Cluster finding on random fields, compared with label propagation
+ */
+/// check hila::Clusters links(): the total over the clusters and the links of 3 clusters,
+/// counted directly.  joined[d][X] != 0 if the sites X and X + d are joined.
+int64_t check_cluster_links(const hila::Clusters &cl, const VectorField<int> &joined) {
+    const auto &lab = cl.get_labels();
+    int64_t err = 0, total = 0, nl = 0;
+    for (size_t i = 0; i < cl.number(); i++)
+        total += cl[i].links();
+    foralldir (d) {
+        onsites (ALL) {
+            if (joined[d][X] != 0)
+                nl += 1;
+        }
+    }
+    if (total != nl)
+        err++;
+    if (cl.number() > 0) {
+        for (size_t k : {(size_t)0, cl.number() / 2, cl.number() - 1}) {
+            uint64_t L = cl[k].label();
+            int64_t c = 0;
+            foralldir (d) {
+                onsites (ALL) {
+                    if (joined[d][X] != 0 && lab[X] == L)
+                        c += 1;
+                }
+            }
+            if (c != cl[k].links())
+                err++;
+        }
+    }
+    return err;
+}
+
+/// merge methods to test: on several ranks both explicitly (vectorized: always iterate)
+std::vector<hila::Clusters::merge_method> cluster_merge_methods() {
+#ifndef VECTORIZED
+    if (hila::number_of_nodes() > 1)
+        return {hila::Clusters::merge_method::iterate, hila::Clusters::merge_method::gather};
+#endif
+    return {hila::Clusters::merge_method::automatic};
+}
+
+std::string merge_name(const hila::Clusters &cl) {
+    auto &mi = cl.merge_info();
+    switch (mi.method) {
+    case hila::Clusters::merge_method::iterate:
+        return ", iterate " + std::to_string(mi.iterations);
+    case hila::Clusters::merge_method::gather:
+        return ", gather " + std::to_string(mi.pairs) + " pairs";
+    default:
+        return "";
+    }
+}
+
+/// the requested method was used
+int64_t check_merge_method(const hila::Clusters &cl, hila::Clusters::merge_method m) {
+    if (m == hila::Clusters::merge_method::automatic)
+        return 0;
+    return cl.merge_info().method != m;
+}
+
+void test_clusters_random() {
+
+    // site percolation thresholds for the colour field test
+#if NDIM == 2
+    constexpr double pc = 0.5927;
+#elif NDIM == 3
+    constexpr double pc = 0.3116;
+#else
+    constexpr double pc = 0.1969;
+#endif
+
+    {
+        // one colour at the percolation threshold, and 3 colours, background -1
+        for (int ncol : {1, 3}) {
+            Field<int> col;
+            double p = (ncol == 1) ? pc : 0.6;
+            onsites (ALL) {
+                if (hila::random() < p)
+                    col[X] = hila::random() * ncol;
+                else
+                    col[X] = -1;
+            }
+            auto ref = reference_cluster_labels(col, -1);
+            for (auto method : cluster_merge_methods()) {
+                hila::Clusters cl;
+                cl.set_merge_method(method);
+                cl.find(col, -1);
+                int64_t diff = compare_cluster_labels(cl, ref) + check_merge_method(cl, method);
+
+                // types of the clusters: type of the label site
+                int64_t terr = 0;
+                if (cl.number() > 0) {
+                    for (int k : {0, (int)cl.number() / 2, (int)cl.number() - 1}) {
+                        SiteIndex s(cl[k].label());
+                        if (col.get_element(s.coordinates()) != cl[k].type())
+                            terr++;
+                    }
+                }
+
+                // links: neighbouring sites of the same colour
+                VectorField<int> joined;
+                foralldir (d) {
+                    onsites (ALL) {
+                        joined[d][X] = (col[X] != -1 && col[X + d] == col[X]) ? 1 : 0;
+                    }
+                }
+                int64_t lerr = check_cluster_links(cl, joined);
+
+                report_pass("Clusters of random field, " + std::to_string(ncol) + " colours, " +
+                                std::to_string(cl.number()) + " clusters" + merge_name(cl),
+                            diff + terr + lerr, 1e-10);
+            }
+        }
+    }
+
+    {
+        // bond clusters at p = 0.25 (near 3d bond percolation)
+        VectorField<int> link;
+        foralldir (d) {
+            onsites (ALL) {
+                link[d][X] = (hila::random() < 0.25) ? 1 : 0;
+            }
+        }
+        auto ref = reference_link_cluster_labels(link);
+        for (auto method : cluster_merge_methods()) {
+            hila::Clusters cl;
+            cl.set_merge_method(method);
+            cl.find(link);
+            report_pass("Link clusters of random links, " + std::to_string(cl.number()) +
+                            " clusters" + merge_name(cl),
+                        compare_cluster_labels(cl, ref) + check_cluster_links(cl, link) +
+                            check_merge_method(cl, method),
+                        1e-10);
+        }
+    }
+
+    {
+        // two neighbouring lines of links without links between them: 2 clusters
+        VectorField<int> link = 0;
+        onsites (ALL) {
+            auto c = X.coordinates();
+            bool on = (c[e_y] == 0 || c[e_y] == 1);
+            for (int d = 2; d < NDIM; d++)
+                if (c[d] != 0)
+                    on = false;
+            if (on)
+                link[e_x][X] = 1;
+        }
+        hila::Clusters cl(link);
+        int64_t err = (cl.number() != 2);
+        // closed lines: as many links as sites
+        if (!err)
+            err = std::abs(cl[0].size() - lattice.size(e_x)) +
+                  std::abs(cl[1].size() - lattice.size(e_x)) +
+                  std::abs(cl[0].links() - lattice.size(e_x)) +
+                  std::abs(cl[1].links() - lattice.size(e_x));
+        report_pass("Link clusters: neighbouring unconnected lines", err, 1e-10);
+    }
+}
+
 /**
  * @brief Test k_binning on an anisotropically blocked lattice
  * @details Field cos(2 pi n x_d / L_d) g(x_perp), blocked by 2 to direction d, has the same
@@ -1428,6 +2175,9 @@ void test_spectraldensity_blocking() {
     CoordinateVector blocking;
     blocking.fill(1);
     blocking[db] = 2;
+    // e.g. the vectorized (AVX) layouts cannot be blocked anisotropically
+    if (!lattice.can_block(blocking))
+        return;
 
     hila::print_dashed_line();
     hila::out0 << "Testing spectraldensity on lattice blocked by " << blocking << '\n';
@@ -1508,6 +2258,7 @@ void test_blocking() {
         test_set_elements_and_select();
         test_fft();
         test_fft_real();
+        test_projection();
 
         lattice.unblock();
         cvfb.unblock_to(cvf);
@@ -1535,9 +2286,326 @@ void test_blocking() {
 
 //////////////////////////////////////////////////////////////////////////////////////////
 
+/// Compare two files byte by byte on rank 0
+bool files_identical(const std::string &a, const std::string &b) {
+    bool same = false;
+    if_rank0 () {
+        std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+        std::vector<char> va((std::istreambuf_iterator<char>(fa)), std::istreambuf_iterator<char>());
+        std::vector<char> vb((std::istreambuf_iterator<char>(fb)), std::istreambuf_iterator<char>());
+        same = fa.good() || fa.eof();
+        same = same && (fb.good() || fb.eof()) && va.size() > 0 && va == vb;
+    }
+    hila::broadcast(same);
+    return same;
+}
+
+/**
+ * @brief Test parallel (MPI-IO) binary Field I/O against the rank 0 serial path.
+ * @details Files written by the two paths must be byte identical, and reading with either
+ * path must reproduce the data exactly.  Also tests write_fields/read_fields, GaugeField
+ * config_write/config_read, writing a Field of another lattice, and reading a smaller
+ * (blocked) lattice configuration replicated to the full lattice.
+ */
+void test_field_io() {
+
+    const bool saved_parallel_io = hila::parallel_io;
+    const std::string fa = "hila_io_test_a.dat", fb = "hila_io_test_b.dat",
+                      fc = "hila_io_test_c.dat";
+
+    Field<Matrix<3, 3, Complex<double>>> f, g, h;
+    Field<Vector<5, float>> v, w;
+    f.gaussian_random();
+    v.gaussian_random();
+
+    // Field::write / read
+    hila::parallel_io = true;
+    f.write(fa);
+    hila::parallel_io = false;
+    f.write(fb);
+    report_pass("Parallel Field::write == serial write", files_identical(fa, fb) ? 0 : 1, 0.5);
+
+    hila::parallel_io = true;
+    g.read(fb);
+    hila::parallel_io = false;
+    h.read(fa);
+    double diff = 0;
+    onsites (ALL) {
+        diff += (g[X] - f[X]).squarenorm() + (h[X] - f[X]).squarenorm();
+    }
+    report_pass("Parallel/serial Field::read", diff, 1e-20);
+
+    // write_fields / read_fields
+    hila::parallel_io = true;
+    write_fields(fa, f, v);
+    hila::parallel_io = false;
+    write_fields(fb, f, v);
+    report_pass("Parallel write_fields == serial", files_identical(fa, fb) ? 0 : 1, 0.5);
+
+    hila::parallel_io = true;
+    g = 0;
+    read_fields(fb, g, w);
+    diff = 0;
+    onsites (ALL) {
+        diff += (g[X] - f[X]).squarenorm() + (w[X] - v[X]).squarenorm();
+    }
+    report_pass("Parallel read_fields", diff, 1e-20);
+
+    // GaugeField config_write / config_read
+    GaugeField<SU<3, double>> U, V, W;
+    foralldir (d)
+        U[d].gaussian_random();
+
+    hila::parallel_io = true;
+    U.config_write(fa);
+    hila::parallel_io = false;
+    U.config_write(fb);
+    report_pass("Parallel GaugeField::config_write == serial", files_identical(fa, fb) ? 0 : 1,
+                0.5);
+
+    hila::parallel_io = true;
+    V.config_read(fb);
+    diff = 0;
+    foralldir (d) {
+        onsites (ALL) {
+            diff += (V[d][X] - U[d][X]).squarenorm();
+        }
+    }
+    report_pass("Parallel GaugeField::config_read", diff, 1e-20);
+
+    CoordinateVector blocking;
+    blocking.fill(2);
+    if (lattice.can_block(blocking)) {
+        // serial reference of f, written on the full lattice
+        hila::parallel_io = false;
+        f.write(fc);
+
+        lattice.block(blocking);
+        {
+            // write a Field of the (non-current) full lattice
+            hila::parallel_io = true;
+            f.write(fb);
+            report_pass("Parallel write of Field on non-current lattice",
+                        files_identical(fb, fc) ? 0 : 1, 0.5);
+
+            // config of the blocked lattice
+            GaugeField<SU<3, double>> Ub;
+            foralldir (d)
+                Ub[d].gaussian_random();
+            Ub.config_write(fa);
+        }
+        lattice.unblock();
+
+        // read blocked config to full lattice: replicates the blocked lattice periodically
+        hila::parallel_io = true;
+        V.config_read(fa);
+        hila::parallel_io = false;
+        W.config_read(fa);
+        diff = 0;
+        foralldir (d) {
+            onsites (ALL) {
+                diff += (V[d][X] - W[d][X]).squarenorm();
+            }
+        }
+        report_pass("Parallel config_read of smaller lattice", diff, 1e-20);
+    }
+
+    hila::parallel_io = saved_parallel_io;
+
+    if_rank0 () {
+        std::remove(fa.c_str());
+        std::remove(fb.c_str());
+        std::remove(fc.c_str());
+    }
+}
+
+/// @internal Check an HDF5 file holding one dataset: signature, end-of-file address equal to
+/// the file size, and dataset raw data (at the first aligned address, 4096) equal to the
+/// contents of binary file fbin.
+bool hdf5_dataset_matches(const std::string &fh5, const std::string &fbin) {
+    bool ok = false;
+    if_rank0 () {
+        std::ifstream a(fh5, std::ios::binary), b(fbin, std::ios::binary);
+        std::vector<char> h5((std::istreambuf_iterator<char>(a)), std::istreambuf_iterator<char>());
+        std::vector<char> raw((std::istreambuf_iterator<char>(b)), std::istreambuf_iterator<char>());
+
+        const uint64_t data_start = 4096;
+        uint64_t eof = 0;
+        if (h5.size() >= 48)
+            for (int i = 0; i < 8; i++)
+                eof |= (uint64_t)(uint8_t)h5[28 + i] << (8 * i);
+
+        ok = h5.size() >= data_start + raw.size() && raw.size() > 0 &&
+             std::memcmp(h5.data(), "\x89HDF\r\n\x1a\n", 8) == 0 && eof == h5.size() &&
+             std::equal(raw.begin(), raw.end(), h5.begin() + data_start);
+    }
+    return hila::broadcast(ok);
+}
+
+/**
+ * @brief Basic test of HDF5 output (hila::hdf5_file) without the HDF5 library.
+ * @details For full Field, subvolume, slice and projection datasets, compares the raw data in
+ * the HDF5 file with the binary output of Field::write, write_subvolume_binary,
+ * write_slice_binary and write_projection_binary, and checks the file signature and
+ * end-of-file address.  Full validation of the files with h5py: applications/test_hdf5.
+ */
+void test_hdf5_output() {
+
+    const std::string fh5 = "hila_hdf5_test.h5", fbin = "hila_hdf5_test.bin";
+
+    Field<Complex<double>> f;
+    f.gaussian_random();
+
+    f.write(fbin);
+    {
+        hila::hdf5_file h5(fh5);
+        h5.attribute("lattice size", lattice.size()).attribute("program", "hila_healthcheck");
+        h5.write("f", f);
+        h5.write("group/f_float", f, hila::io::to_float).attribute("note", "single precision");
+    }
+    report_pass("HDF5 Field dataset", hdf5_dataset_matches(fh5, fbin) ? 0 : 1, 0.5);
+
+    // subvolume: from 1/4 to 3/4 of the lattice, not on all ranks
+    CoordinateVector cmin, cmax, slice;
+    foralldir (d) {
+        cmin[d] = lattice.size(d) / 4;
+        cmax[d] = (3 * lattice.size(d)) / 4;
+        slice[d] = (d == e_x || d == e_y) ? -1 : lattice.size(d) / 3;
+    }
+    f.write_subvolume_binary(fbin, cmin, cmax, true);
+    {
+        hila::hdf5_file h5(fh5);
+        h5.write_subvolume("f", f, cmin, cmax, hila::io::to_float);
+    }
+    report_pass("HDF5 subvolume dataset", hdf5_dataset_matches(fh5, fbin) ? 0 : 1, 0.5);
+
+    f.write_slice_binary(fbin, slice);
+    {
+        hila::hdf5_file h5(fh5);
+        h5.write_slice("f", f, slice);
+    }
+    report_pass("HDF5 slice dataset", hdf5_dataset_matches(fh5, fbin) ? 0 : 1, 0.5);
+
+    f.write_projection_binary(fbin, {e_y}, cmin, cmax);
+    {
+        hila::hdf5_file h5(fh5);
+        h5.write_projection("f", f, {e_y}, cmin, cmax);
+    }
+    report_pass("HDF5 projection dataset", hdf5_dataset_matches(fh5, fbin) ? 0 : 1, 0.5);
+
+    if_rank0 () {
+        std::remove(fh5.c_str());
+        std::remove(fbin.c_str());
+    }
+}
+
+/**
+ * @brief Test the Field output functions with format flags (hila::io::output_flags) against
+ * the established writers, with parallel_io on and off.
+ */
+void test_output_flags() {
+
+    const std::string fa = "hila_flags_a.dat", fb = "hila_flags_b.dat", fh5 = "hila_flags.h5";
+    const bool saved_parallel_io = hila::parallel_io;
+
+    Field<Complex<double>> f;
+    f.gaussian_random();
+
+    CoordinateVector cmin, cmax, lmin, lmax, slice;
+    foralldir (d) {
+        cmin[d] = lattice.size(d) / 4;
+        cmax[d] = (3 * lattice.size(d)) / 4;
+        lmin[d] = 0;
+        lmax[d] = lattice.size(d) - 1;
+        slice[d] = (d == e_x || d == e_y) ? -1 : lattice.size(d) / 3;
+    }
+
+    // check that flag version (run with parallel_io on and off) gives file identical to fb
+    auto check = [&](const std::string &msg, auto &&write_a) {
+        bool ok = true;
+        for (bool par : {true, false}) {
+            hila::parallel_io = par;
+            write_a();
+            ok = ok && files_identical(fa, fb);
+        }
+        hila::parallel_io = saved_parallel_io;
+        report_pass("Output flags: " + msg, ok ? 0 : 1, 0.5);
+    };
+
+    f.write(fb, true);
+    check("write binary", [&]() { f.write(fa, hila::io::binary); });
+
+    f.write_subvolume_binary(fb, lmin, lmax, true);
+    check("write binary to_float", [&]() { f.write(fa, hila::io::binary | hila::io::to_float); });
+
+    f.write_subvolume_binary(fb, cmin, cmax, true);
+    check("write_subvolume binary to_float",
+          [&]() { f.write_subvolume(fa, cmin, cmax, hila::io::binary | hila::io::to_float); });
+
+    f.write_subvolume(fb, cmin, cmax, 7);
+    check("write_subvolume ascii", [&]() { f.write_subvolume(fa, cmin, cmax, hila::io::ascii, 7); });
+
+    f.write_slice_binary(fb, slice);
+    check("write_slice default format", [&]() { f.write_slice(fa, slice, hila::io::none); });
+
+    f.write_projection_binary(fb, {e_y}, cmin, cmax, true);
+    check("write_projection binary to_float", [&]() {
+        f.write_projection(fa, {e_y}, cmin, cmax, hila::io::binary | hila::io::to_float);
+    });
+
+    // HDF5 from file name with the old signatures, and with flags
+    f.write(fb, true);
+    f.write(fh5);
+    report_pass("Output flags: write(\"*.h5\") gives HDF5", hdf5_dataset_matches(fh5, fb) ? 0 : 1,
+                0.5);
+
+    f.write_slice_binary(fb, slice);
+    f.write_slice(fh5, slice);
+    report_pass("Output flags: write_slice(\"*.h5\") gives HDF5",
+                hdf5_dataset_matches(fh5, fb) ? 0 : 1, 0.5);
+
+    f.write_projection_binary(fb, {e_y}, cmin, cmax, true);
+    f.write_projection(fh5, {e_y}, cmin, cmax, hila::io::hdf5 | hila::io::to_float);
+    report_pass("Output flags: write_projection hdf5 to_float",
+                hdf5_dataset_matches(fh5, fb) ? 0 : 1, 0.5);
+
+    // VTKHDF: flag vtk implies hdf5, conflicts with ascii/binary, implied by name *.vtkhdf
+    using namespace hila::io;
+    bool vtk_flags_ok = output_format(vtk, "a.dat") == hdf5 &&
+                        output_format(vtk | hila::io::to_float, "a.h5") == hdf5 &&
+                        output_format(vtk | binary, "a.dat") == none &&
+                        output_format(none, "a.vtkhdf") == hdf5 &&
+                        output_format(none, "a.hdf") == hdf5 && is_vtk_output(none, "a.vtkhdf") &&
+                        is_vtk_output(vtk, "a.h5") && !is_vtk_output(hdf5, "a.h5");
+    report_pass("Output flags: vtk flag and file names", vtk_flags_ok ? 0 : 1, 0.5);
+
+    // 2d slice (x, y) in VTKHDF format, data identical to the binary slice
+    const std::string fvtk = "hila_flags.vtkhdf";
+    f.write_slice_binary(fb, slice, true);
+    f.write_slice(fvtk, slice, hila::io::to_float);
+    report_pass("Output flags: write_slice(\"*.vtkhdf\") to_float",
+                hdf5_dataset_matches(fvtk, fb) ? 0 : 1, 0.5);
+
+    if_rank0 () {
+        std::remove(fa.c_str());
+        std::remove(fb.c_str());
+        std::remove(fh5.c_str());
+        std::remove(fvtk.c_str());
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////
+
 int main(int argc, char **argv) {
 
+    hila::cmdline.add_flag("-no_io", "skip the Field file I/O tests (they write files of "
+                                     "the size of a few Fields)",
+                           "", 0);
+
     hila::initialize(argc, argv);
+
+    // Field file I/O tests are on by default
+    bool do_io_tests = !hila::cmdline.flag_present("-no_io");
 
     hila::input par("parameters");
 
@@ -1566,7 +2634,10 @@ int main(int argc, char **argv) {
     test_random();
     test_set_elements_and_select();
     test_shift();
+    test_boundary_conditions();
+    test_loop_local_index();
     test_subvolumes();
+    test_projection();
     test_matrix_operations();
     test_element_operations();
     test_fft();
@@ -1576,6 +2647,14 @@ int main(int argc, char **argv) {
     test_matrix_algebra();
     test_extended();
     test_clusters();
+    test_clusters_random();
+    if (do_io_tests) {
+        test_field_io();
+        test_hdf5_output();
+        test_output_flags();
+    } else {
+        hila::out0 << "Field I/O tests skipped (-no_io)\n";
+    }
     test_blocking();
     test_spectraldensity_blocking();
 
