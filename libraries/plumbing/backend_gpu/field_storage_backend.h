@@ -1,8 +1,8 @@
 #ifndef GPU_BACKEND_H
 #define GPU_BACKEND_H
 
-#include "../defs.h"
-#include "../field_storage.h"
+#include "plumbing/defs.h"
+#include "plumbing/field_storage.h"
 
 /* CUDA / HIP implementations */
 template <typename T>
@@ -65,7 +65,7 @@ __device__ inline auto field_storage<T>::get(const unsigned i,
 template <typename T>
 // template <typename A>
 __device__ inline void field_storage<T>::set(const T &value, const unsigned i,
-                                             const unsigned field_alloc_size) {
+                                             const unsigned field_alloc_size) const {
     // assert(i < field_alloc_size);
     using base_t = hila::arithmetic_type<T>;
     constexpr unsigned n_elements = sizeof(T) / sizeof(base_t);
@@ -358,6 +358,10 @@ auto field_storage<T>::get(const unsigned i, const unsigned field_alloc_size) co
     T value;
     return value;
 }
+// dummy also for set, used in loops in field_comm.h
+template <typename T>
+void field_storage<T>::set(const T &value, const unsigned i,
+                           const unsigned field_alloc_size) const {}
 template <typename T>
 auto field_storage<T>::get_element(const unsigned i, const Lattice lattice) const {
     T value;

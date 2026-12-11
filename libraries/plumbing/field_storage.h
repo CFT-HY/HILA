@@ -45,8 +45,9 @@ class field_storage {
     // Get an element in a loop
     DEVICE inline auto get(const unsigned i, const unsigned field_alloc_size) const;
 
-    // template <typename A>
-    DEVICE inline void set(const T &value, const unsigned i, const unsigned field_alloc_size);
+    // Set an element in a loop. Marked const to allow writing through a copy of field_storage
+    // captured in a loop, modifies only content in the fieldbuf
+    DEVICE inline void set(const T &value, const unsigned i, const unsigned field_alloc_size) const;
 
     // Get a single element outside loops
     auto get_element(const unsigned i, const Lattice lattice) const;

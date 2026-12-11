@@ -14,7 +14,7 @@ inline auto field_storage<T>::get(const unsigned i, const unsigned field_alloc_s
 template <typename T>
 // template <typename A>
 inline void field_storage<T>::set(const T &value, const unsigned i,
-                                  const unsigned field_alloc_size) {
+                                  const unsigned field_alloc_size) const {
     fieldbuf[i] = value;
 }
 

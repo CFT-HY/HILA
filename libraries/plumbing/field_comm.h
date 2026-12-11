@@ -1631,15 +1631,38 @@ void Field<T, BC>::block_from(Field<T, BC> &orig) {
     if (blocklat->mynode.volume == 0)
         return;
 
+    CoordinateVector blockfactor = parentlat->l_size.element_div(blocklat->l_size);
 
-    // alloc temp array, size of the blocked lattice
+#if !defined(GPU_OVERLAP_COMM) && !defined(VECTORIZED)
+
+    // Loop over the blocked lattice and read the parent site directly from the storage
+    // of orig.  Parent site index is computed from the coordinates with the arithmetic
+    // layout of the parent node.  Blocked lattice has the same node division as parent,
+    // thus the parent site is always on this node.
+    const hila::site_layout_struct parent_layout = parentlat->mynode.layout;
+    const unsigned parent_alloc_size = parentlat->mynode.field_alloc_size;
+    const field_storage<T> orig_data = orig.fs->payload;
+
+    lattice.switch_to(blocklat);
+
+    onsites (ALL) {
+        CoordinateVector cv = X.coordinates().element_mul(blockfactor);
+        (*this)[X] = orig_data.get(parent_layout.site_index(cv), parent_alloc_size);
+    }
+
+    lattice.switch_to(currentlat);
+
+#else // TODO
+    // GPU_OVERLAP_COMM: site index is not arithmetic, it is mapped through
+    // mynode.map_site_index (host only).  VECTORIZED: field_storage has no get/set, and
+    // blocking is not available with the vector layout anyway (can_block() is false), this
+    // is only compiled.  Use temp array, size of the blocked lattice
     size_t bufsize = blocklat->mynode.volume;
     T *buf = (T *)d_malloc(bufsize * sizeof(T));
 
     // switch to parent if needed
     lattice.switch_to(parentlat);
 
-    CoordinateVector blockfactor = parentlat->l_size.element_div(blocklat->l_size);
     CoordinateVector cvmin = blocklat->mynode.min;
     auto size_factor = blocklat->mynode.size_factor;
 
@@ -1664,6 +1687,7 @@ void Field<T, BC>::block_from(Field<T, BC> &orig) {
     lattice.switch_to(currentlat);
 
     d_free(buf);
+#endif
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -1694,11 +1718,37 @@ void Field<T, BC>::unblock_to(Field<T, BC> &target) const {
     if (blocklat->mynode.volume == 0)
         return;
 
-    // alloc temp array, size of the blocked lattice
+    CoordinateVector blockfactor = parentlat->l_size.element_div(blocklat->l_size);
+
+#if !defined(GPU_OVERLAP_COMM) && !defined(VECTORIZED)
+
+    // Loop over the blocked lattice and write the parent site directly to the storage of
+    // target, see block_from() above.  Sites not on the blocked lattice are not touched.
+    lattice.switch_to(parentlat);
+    target.check_alloc();
+    target.will_change();
+
+    const hila::site_layout_struct parent_layout = parentlat->mynode.layout;
+    const unsigned parent_alloc_size = parentlat->mynode.field_alloc_size;
+    const field_storage<T> target_data = target.fs->payload;
+
+    lattice.switch_to(blocklat);
+
+    onsites (ALL) {
+        CoordinateVector cv = X.coordinates().element_mul(blockfactor);
+        target_data.set((*this)[X], parent_layout.site_index(cv), parent_alloc_size);
+    }
+
+    target.mark_changed(ALL);
+
+    lattice.switch_to(currentlat);
+
+#else // TODO
+    // GPU_OVERLAP_COMM or VECTORIZED (see block_from()): use temp array, size of the
+    // blocked lattice
     size_t bufsize = blocklat->mynode.volume;
     T *buf = (T *)d_malloc(bufsize * sizeof(T));
 
-    CoordinateVector blockfactor = parentlat->l_size.element_div(blocklat->l_size);
     CoordinateVector cvmin = blocklat->mynode.min;
     auto size_factor = blocklat->mynode.size_factor;
 
@@ -1725,6 +1775,7 @@ void Field<T, BC>::unblock_to(Field<T, BC> &target) const {
     lattice.switch_to(currentlat);
 
     d_free(buf);
+#endif
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -1748,37 +1799,11 @@ void Field<T, BC>::block_to_current_lattice() {
     if (currentlat->mynode.volume == 0)
         return;
 
-    // alloc temp array, size of the blocked lattice
-    size_t bufsize = currentlat->mynode.volume;
-    T *buf = (T *)d_malloc(bufsize * sizeof(T));
-
-    // switch to this fields lattice
-    lattice.switch_to(thislat);
-
-    CoordinateVector blockfactor = thislat->l_size.element_div(currentlat->l_size);
-    CoordinateVector cvmin = currentlat->mynode.min;
-    auto size_factor = currentlat->mynode.size_factor;
-
-    #pragma hila direct_access(buf)
-    onsites (ALL) {
-        if (X.coordinates().is_divisible(blockfactor)) {
-            // get blocked coords logically on this
-            Vector<NDIM, unsigned> cv = X.coordinates().element_div(blockfactor) - cvmin;
-            buf[cv.dot(size_factor)] = (*this)[X];
-        }
-    }
-
-    lattice.switch_to(currentlat);
+    // block to a new field on the current lattice and move it in place of this
+    Field<T, BC> blocked;
+    blocked.block_from(*this);
     (*this).clear();
-
-    #pragma hila direct_access(buf)
-    onsites (ALL) {
-        // get blocked coords logically on this node
-        Vector<NDIM, unsigned> cv = X.coordinates() - cvmin;
-        (*this)[X] = buf[cv.dot(size_factor)];
-    }
-
-    d_free(buf);
+    (*this) = std::move(blocked);
 }
 
 
