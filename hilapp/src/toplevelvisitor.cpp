@@ -1125,8 +1125,10 @@ bool TopLevelVisitor::handle_full_loop_stmt(Stmt *ls, bool field_parity_ok) {
     check_field_ref_list();
     process_loop_functions(); // revisit functions when vars are fully resolved
 
+    // if no RNG is found, functions called here but defined in other files are checked at
+    // link time not to use RNG (if they do, their declarations must have contains_rng)
     if (!loop_info.contains_random)
-        loop_info.contains_random = contains_random(ls);
+        loop_info.contains_random = contains_random(ls, true);
 
     // check here also if conditionals are site dependent through var dependence
     // because var_info_list was checked above, once is enough
@@ -3250,6 +3252,8 @@ bool TopLevelVisitor::VisitFunctionDecl(FunctionDecl *f) {
 
     // llvm::errs() << "Function " << f->getNameInfo().getName() << "\n";
 
+    check_rng_of_function_definition(f);
+
     // Field functions are rewritten in place, see field_function.cpp.  Templates are
     // rewritten when called in a loop, non-templates always (the original body
     // would not link)
@@ -3364,6 +3368,39 @@ bool TopLevelVisitor::VisitFunctionDecl(FunctionDecl *f) {
 
 
     return true;
+}
+
+////////////////////////////////////////////////////////////////////////
+/// Check RNG use of a function defined in this file which can be called from
+/// other files.  hilapp sees only one file at a time, so other files rely on
+/// '#pragma hila contains_rng' in the declaration.
+///  - loop_function using RNG without contains_rng is an error
+///  - a function not using RNG defines a symbol for the link-time check, see
+///    state::rng_check_defs
+////////////////////////////////////////////////////////////////////////
+
+void TopLevelVisitor::check_rng_of_function_definition(FunctionDecl *f) {
+
+    if (!f->isThisDeclarationADefinition() || !f->hasBody() ||
+        !srcMgr.isInMainFile(f->getLocation()) || !is_rng_link_check_candidate(f))
+        return;
+
+    bool is_loop_function = has_pragma(f, pragma_hila::LOOP_FUNCTION);
+    bool has_rng_pragma = has_pragma(f, pragma_hila::CONTAINS_RNG);
+
+    // for loop functions check also calls to functions defined in other files
+    bool has_rng = has_rng_pragma || contains_random(f->getBody(), is_loop_function);
+
+    if (has_rng && !has_rng_pragma && is_loop_function) {
+        reportDiag(DiagnosticsEngine::Level::Error, f->getLocation(),
+                   "loop function '%0' uses random numbers, but it is not declared with "
+                   "'#pragma hila contains_rng'. Use '#pragma hila loop_function contains_rng' "
+                   "here and in the declarations of '%0' in other files",
+                   f->getQualifiedNameAsString().c_str());
+    }
+
+    if (!has_rng)
+        state::rng_check_defs.insert(rng_link_check_symbol(f));
 }
 
 ////////////////////////////////////////////////////////////////////////

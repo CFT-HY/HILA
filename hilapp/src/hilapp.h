@@ -92,6 +92,7 @@ extern llvm::cl::opt<bool> no_interleaved_comm;
 extern llvm::cl::opt<int> verbosity;
 extern llvm::cl::opt<int> avx_info;
 extern llvm::cl::opt<bool> comment_pragmas;
+extern llvm::cl::opt<bool> no_rng_link_check;
 extern llvm::cl::opt<std::string> cppstd;
 
 // save also the original argc and argv
@@ -101,6 +102,16 @@ extern const char **argv;
 
 namespace state {
 extern bool compile_errors_occurred; // = false;
+
+/// Link-time check of '#pragma hila contains_rng' consistency between files.
+/// rng_check_defs: symbols defined in this file, one for each externally visible function
+///                 defined here which does not use random numbers.
+/// rng_check_refs: symbols referenced in this file, one for each function called in a site
+///                 loop without visible body and without contains_rng.
+/// A function which uses random numbers does not define its symbol, so a reference to it
+/// fails at link time.
+extern std::set<std::string> rng_check_defs;
+extern std::set<std::string> rng_check_refs;
 };
 
 extern llvm::cl::OptionCategory HilappCategory;

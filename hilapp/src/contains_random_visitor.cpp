@@ -14,6 +14,10 @@
 // - prevents infinite loop in recursion
 static std::vector<FunctionDecl *> fdecls;
 
+// functions without visible body called (for the link-time contains_rng check)
+static std::vector<FunctionDecl *> bodyless_calls;
+static bool collect_bodyless_calls = false;
+
 class containsRandomChecker : public GeneralVisitor,
                               public RecursiveASTVisitor<containsRandomChecker> {
 
@@ -40,7 +44,11 @@ class containsRandomChecker : public GeneralVisitor,
                     return false;
                 }
 
-                if (FD->hasBody()) {
+                if (!FD->hasBody()) {
+                    // defined in another file, RNG use cannot be checked here
+                    if (collect_bodyless_calls && is_rng_link_check_candidate(FD))
+                        bodyless_calls.push_back(FD);
+                } else {
                     // some other function, go in it hierarchially
                     for (auto d : fdecls) {
                         if (d == FD)
@@ -77,13 +85,24 @@ class containsRandomChecker : public GeneralVisitor,
 /// return is true.
 ////////////////////////////////////////////////////////////////////////////////////
 
-bool GeneralVisitor::contains_random(Stmt *s) {
+bool GeneralVisitor::contains_random(Stmt *s, bool collect_link_refs) {
 
     containsRandomChecker checker(*this);
     fdecls.clear();
+    bodyless_calls.clear();
+    collect_bodyless_calls = collect_link_refs && !cmdline::no_rng_link_check;
 
     checker.TraverseStmt(s);
 
+    // If RNG is found, the loop is set up for RNG and calls to other functions are
+    // safe.  If not, all functions defined elsewhere must not use RNG - check at link time
+    if (collect_bodyless_calls && !checker.found_random) {
+        for (FunctionDecl *fd : bodyless_calls)
+            state::rng_check_refs.insert(rng_link_check_symbol(fd));
+    }
+
     fdecls.clear();
+    bodyless_calls.clear();
+    collect_bodyless_calls = false;
     return (checker.found_random);
 }

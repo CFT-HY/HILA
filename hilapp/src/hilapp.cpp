@@ -39,6 +39,8 @@ std::vector<field_function_call> field_function_call_list = {};
 // std::vector<func_prototype_struct> prototype_vector = {};
 
 bool state::compile_errors_occurred = false;
+std::set<std::string> state::rng_check_defs;
+std::set<std::string> state::rng_check_refs;
 
 bool skip_this_translation_unit = false;
 
@@ -154,6 +156,12 @@ llvm::cl::opt<bool>
     cmdline::comment_pragmas("comment-pragmas",
                              llvm::cl::desc("Comment out '#pragma hila' -pragmas in output"),
                              llvm::cl::cat(HilappCategory));
+
+llvm::cl::opt<bool> cmdline::no_rng_link_check(
+    "no-rng-link-check",
+    llvm::cl::desc("Do not check at link time that functions defined in other files and called "
+                   "in site loops use '#pragma hila contains_rng' consistently"),
+    llvm::cl::cat(HilappCategory));
 
 llvm::cl::opt<std::string> cmdline::cppstd("std", llvm::cl::desc("c++ standard, e.g. -std=c++17"),
                                    llvm::cl::cat(HilappCategory));
@@ -995,6 +1003,32 @@ void set_fid_modified(const FileID FID) {
     }
 }
 
+/// Code for the link-time check of '#pragma hila contains_rng', appended to the output.
+/// See state::rng_check_defs and state::rng_check_refs
+std::string rng_link_check_code() {
+    if (state::rng_check_defs.empty() && state::rng_check_refs.empty())
+        return "";
+
+    std::stringstream code;
+    code << "\n//--------------------------------------------------------------------------\n"
+         << "// hilapp: link-time check of '#pragma hila contains_rng'.  If linking fails with\n"
+         << "// undefined reference to 'hila_contains_rng_missing_from_declaration_of_NAME',\n"
+         << "// the function NAME (mangled, see c++filt _NAME) uses random numbers, but it is\n"
+         << "// declared without '#pragma hila contains_rng' in the file with the reference.\n"
+         << "// If NAME is compiled without hilapp, use hilapp option -no-rng-link-check.\n";
+    for (const std::string &sym : state::rng_check_defs) {
+        code << "extern \"C\" const char " << sym << " = 0;\n";
+    }
+    int i = 0;
+    for (const std::string &sym : state::rng_check_refs) {
+        code << "extern \"C\" const char " << sym << ";\n"
+             << "__attribute__((used)) static const char *const hila_rng_link_check_ref_" << i++
+             << " = &" << sym << ";\n";
+    }
+    code << "//--------------------------------------------------------------------------\n";
+    return code.str();
+}
+
 /// For each source file provided to the tool, a new FrontendAction is created.
 class MyFrontendAction : public ASTFrontendAction {
   private:
@@ -1213,7 +1247,8 @@ class MyFrontendAction : public ASTFrontendAction {
 
             if (!state::compile_errors_occurred) {
                 write_output_file(cmdline::output_filename,
-                                  get_file_buffer(TheRewriter, SM.getMainFileID())->dump());
+                                  get_file_buffer(TheRewriter, SM.getMainFileID())->dump() +
+                                      rng_link_check_code());
 
             } else {
                 llvm::errs() << program_name << ": not writing output due to compile errors\n";
@@ -1222,6 +1257,8 @@ class MyFrontendAction : public ASTFrontendAction {
 
         file_buffer_list.clear();
         file_id_list.clear();
+        state::rng_check_defs.clear();
+        state::rng_check_refs.clear();
 
         // EndSourceFile();
     }

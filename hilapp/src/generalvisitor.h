@@ -227,8 +227,17 @@ class GeneralVisitor {
         return e->getType().getCanonicalType().getUnqualifiedType().getAsString(PP);
     }
 
-    /// check if stmt contains random number generator
-    bool contains_random(Stmt *s);
+    /// check if stmt contains random number generator.
+    /// If collect_link_refs is true and no RNG is found, calls to functions defined in other
+    /// files (no body visible) are registered for the link-time contains_rng check
+    bool contains_random(Stmt *s, bool collect_link_refs = false);
+
+    /// Is the function a target of the link-time contains_rng check: a non-inline,
+    /// non-template, externally visible function in user code
+    bool is_rng_link_check_candidate(const FunctionDecl *fd);
+
+    /// Name of the link-time contains_rng check symbol of the function
+    std::string rng_link_check_symbol(const FunctionDecl *fd);
 
     /// similarly if contains #pragma hila novector -functions, recursively
     bool contains_novector(Stmt *s);

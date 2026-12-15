@@ -205,6 +205,7 @@ class TopLevelVisitor : public GeneralVisitor, public RecursiveASTVisitor<TopLev
     void handle_loop_const_expr_ref(Expr *E, bool is_assign = false, std::string assignop = "");
 
     bool loop_function_check(Decl *fd);
+    void check_rng_of_function_definition(FunctionDecl *f);
 
     void visit_loop_function_decl(Decl *d);
 

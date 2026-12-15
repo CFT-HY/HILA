@@ -1,5 +1,6 @@
 #include "stringops.h"
 #include "generalvisitor.h"
+#include "clang/AST/Mangle.h"
 
 #include <sstream>
 
@@ -945,4 +946,84 @@ bool GeneralVisitor::has_pragma(const SourceLocation l, const pragma_hila pragma
     }
 
     return false;
+}
+
+//////////////////////////////////////////////////////////////////////////////////////////
+/// Link-time check of '#pragma hila contains_rng'.  hilapp sees one file at a time, so
+/// it cannot see whether a function defined in another file uses random numbers.
+/// The file defining the function defines a symbol if the function does NOT use RNG,
+/// and the file calling it in a site loop without contains_rng references the symbol.
+/// These are restricted to functions which have exactly one definition in the program.
+//////////////////////////////////////////////////////////////////////////////////////////
+
+/// "Dummy" types of the site index X; functions using these are only declared, and
+/// hilapp replaces calls to them
+static bool is_X_dummy_type(QualType t) {
+    if (const CXXRecordDecl *rd = t.getNonReferenceType()->getAsCXXRecordDecl()) {
+        std::string name = rd->getNameAsString();
+        return name == "X_index_type" || name == "X_plus_direction" || name == "X_plus_offset";
+    }
+    return false;
+}
+
+bool GeneralVisitor::is_rng_link_check_candidate(const FunctionDecl *fd) {
+    if (fd == nullptr)
+        return false;
+    if (srcMgr.isInSystemHeader(fd->getLocation()))
+        return false;
+    if (fd->isImplicit() || fd->isDefaulted() || fd->isDeleted() || fd->isMain() ||
+        fd->getBuiltinID() != 0)
+        return false;
+    // inline functions have the body visible in every file where they are used
+    if (fd->isInlined() || fd->isConstexpr())
+        return false;
+    if (fd->isTemplated() ||
+        fd->getTemplatedKind() != FunctionDecl::TemplatedKind::TK_NonTemplate)
+        return false;
+    if (!fd->isExternallyVisible() || fd->hasAttr<WeakAttr>())
+        return false;
+    // constructors and destructors have several symbols, skip these
+    if (isa<CXXConstructorDecl>(fd) || isa<CXXDestructorDecl>(fd))
+        return false;
+    // virtual call may go to a different function
+    if (const CXXMethodDecl *md = dyn_cast<CXXMethodDecl>(fd)) {
+        if (md->isVirtual())
+            return false;
+        if (md->getParent()->getNameAsString() == "X_index_type")
+            return false;
+    }
+    // X + dir etc. are not real functions
+    if (is_X_dummy_type(fd->getReturnType()))
+        return false;
+    for (const ParmVarDecl *pv : fd->parameters()) {
+        if (is_X_dummy_type(pv->getType()))
+            return false;
+    }
+    return true;
+}
+
+std::string GeneralVisitor::rng_link_check_symbol(const FunctionDecl *fd) {
+    // Use the linker name of the function, it is the same in all files
+    std::unique_ptr<MangleContext> mc(Context->createMangleContext());
+    std::string mangled;
+    llvm::raw_string_ostream os(mangled);
+    if (mc->shouldMangleDeclName(fd))
+        mc->mangleName(GlobalDecl(fd), os);
+    else
+        os << fd->getNameAsString();
+    os.flush();
+
+    // make it a valid identifier, and strip leading '_' to avoid reserved '__'
+    std::string name;
+    for (char c : mangled) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_')
+            name.push_back(c);
+        else
+            name.push_back('_');
+    }
+    size_t start = name.find_first_not_of('_');
+    if (start != std::string::npos)
+        name = name.substr(start);
+
+    return "hila_contains_rng_missing_from_declaration_of_" + name;
 }
