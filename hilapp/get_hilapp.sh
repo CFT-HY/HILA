@@ -166,6 +166,9 @@ if [ -e "${bin_dir}/hilapp" ]; then
     mv -f "${bin_dir}/hilapp" "${bin_dir}/hilapp.previous"
 fi
 mv "${tmp}/x/hilapp" "${bin_dir}/hilapp"
+# tar keeps the build time of the release, set the install time instead: applications
+# depend on the hilapp binary (libraries/main.mk) and must be recompiled with it
+touch "${bin_dir}/hilapp"
 
 # clang builtin headers (stddef.h etc.) of the binary, hilapp finds them in hilapp/include
 if [ -d "${tmp}/x/include" ]; then

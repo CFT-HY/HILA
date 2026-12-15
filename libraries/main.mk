@@ -198,6 +198,9 @@ HILA_HEADERS += $(wildcard src/*.h src/*/*.h)
 
 ALL_DEPEND := $(LASTMAKE) $(HILA_HEADERS)
 
+# A new hilapp may generate different code, so updating it recompiles everything
+ALL_DEPEND += $(wildcard $(HILAPP))
+
 HILA_OPTS += -I. -I./src -I$(HILA_INCLUDE_DIR) -I$(HILA_INCLUDE_DIR)/plumbing -I$(HILA_INCLUDE_DIR)/datatypes -I$(HILA_INCLUDE_DIR)/tools
 
 # Add the (possible) std. includes for hilapp
