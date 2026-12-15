@@ -345,7 +345,16 @@ OBJECTS = \
 
 
 
-$(BUILDDIR)/%.o : $(SRCDIR)/%.cpp ${HEADERS} Makefile
+# Objects compiled with one LLVM version do not link with another one.  Record the LLVM
+# installation, version and static/non-static build in a stamp file, which is rewritten
+# (and thus all objects recompiled) only when these change.
+LLVM_STAMP := $(BUILDDIR)/.llvm_version
+LLVM_ID := $(strip $(LLVM_PATH) $(shell $(LLVM_BIN_PATH)/llvm-config --version) $(STATIC))
+ifneq ($(LLVM_ID),$(strip $(shell cat $(LLVM_STAMP) 2>/dev/null)))
+$(shell mkdir -p $(BUILDDIR) && echo '$(LLVM_ID)' > $(LLVM_STAMP))
+endif
+
+$(BUILDDIR)/%.o : $(SRCDIR)/%.cpp ${HEADERS} Makefile $(LLVM_STAMP)
 	@mkdir -p $(BUILDDIR)
 	$(CXX) -c $(CXXFLAGS) $(STATIC) $(LLVM_CXXFLAGS) $(CLANG_INCLUDES) $< -o $@
 
@@ -377,7 +386,7 @@ $(GIT_SHA_FILE):
 endif
 
 # make separate rule for stringops
-$(BUILDDIR)/stringops.o : $(SRCDIR)/stringops.cpp $(HEADERS) Makefile $(GIT_SHA_FILE)
+$(BUILDDIR)/stringops.o : $(SRCDIR)/stringops.cpp $(HEADERS) Makefile $(GIT_SHA_FILE) $(LLVM_STAMP)
 	@mkdir -p $(BUILDDIR)
 	$(CXX) -c $(CXXFLAGS) $(STATIC) $(LLVM_CXXFLAGS) $(CLANG_INCLUDES) $(SHA_OPT) $(RESOURCE_OPT) $< -o $@
 
