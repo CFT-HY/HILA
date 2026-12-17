@@ -7,6 +7,7 @@
 #include "hila.h"
 
 #include "clusters.h"
+#include <map>
 
 // unistd.h needed for isatty()
 #include <unistd.h>
@@ -2156,6 +2157,415 @@ void test_clusters_random() {
     }
 }
 
+//--------------------------------------------------------------------------------
+// Winding of the clusters around the periodic lattice
+
+std::string winding_str(const hila::ClusterWinding &w) {
+    std::string s = "{";
+    for (int k = 0; k < w.rank; k++) {
+        s += (k > 0) ? ", (" : "(";
+        for (int d = 0; d < NDIM; d++)
+            s += (d > 0 ? " " : "") + std::to_string(w.v[k][d]);
+        s += ")";
+    }
+    return s + "}";
+}
+
+/// winding basis given directly (must be in the normal form)
+hila::ClusterWinding winding_of(const std::vector<CoordinateVector> &rows) {
+    hila::ClusterWinding w;
+    w.rank = rows.size();
+    for (int k = 0; k < w.rank; k++)
+        w.v[k] = rows[k];
+    return w;
+}
+
+CoordinateVector cvec(int x, int y, int z = 0) {
+    CoordinateVector c = 0;
+    c[0] = x;
+    c[1] = y;
+#if NDIM > 2
+    c[2] = z;
+#endif
+    return c;
+}
+
+/// set the links of a path from start, steps +-d (lattice periodic)
+void add_link_path(VectorField<int> &link, CoordinateVector c, const std::vector<Direction> &steps) {
+    std::vector<CoordinateVector> cs[NDIM];
+    for (Direction s : steps) {
+        if (is_up_dir(s)) {
+            cs[s].push_back(c);
+            c = (c + s).mod(lattice.size());
+        } else {
+            c = (c + s).mod(lattice.size());
+            cs[-s].push_back(c);
+        }
+    }
+    foralldir (d) {
+        if (cs[d].size() > 0)
+            link[d].set_elements(std::vector<int>(cs[d].size(), 1), cs[d]);
+    }
+}
+
+/// steps of a closed staircase path with a * size(x) steps to x and b * size(y) to y
+std::vector<Direction> staircase(int a, int b) {
+    int nx = a * lattice.size(e_x), ny = b * lattice.size(e_y), n = nx + ny;
+    std::vector<Direction> st;
+    for (int i = 0; i < n; i++)
+        st.push_back(((int64_t)(i + 1) * nx / n > (int64_t)i * nx / n) ? e_x : e_y);
+    return st;
+}
+
+std::vector<Direction> repeat(Direction d, int n) {
+    return std::vector<Direction>(n, d);
+}
+
+/// Reference windings: label propagation which carries also the position W of each site
+/// relative to its label site, in units of the lattice periods.  At convergence W is defined by
+/// the propagation tree, and the windings W(X) + crossing - W(X + d) of the links of a cluster
+/// (the windings of the fundamental cycles) generate its winding lattice.
+/// joined[d][X] != 0 if X and X + d are joined.
+std::map<uint64_t, hila::ClusterWinding> reference_windings(const VectorField<int> &joined) {
+    Field<uint64_t> lab, nl;
+    Field<CoordinateVector> W, nW;
+    Field<int> active = 0;
+    foralldir (d) {
+        onsites (ALL) {
+            if (joined[d][X] != 0 || joined[d][X - d] != 0)
+                active[X] = 1;
+        }
+    }
+    onsites (ALL) {
+        if (active[X] != 0)
+            lab[X] = SiteIndex(X.coordinates()).value;
+        else
+            lab[X] = hila::Clusters::background_label;
+        W[X] = 0;
+    }
+    CoordinateVector top;
+    foralldir (d)
+        top[d] = lattice.size(d) - 1;
+
+    int64_t changed;
+    do {
+        nl = lab;
+        nW = W;
+        foralldir (d) {
+            CoordinateVector ed = 0;
+            ed[d] = 1;
+            onsites (ALL) {
+                // W(X + d) = W(X) + e_d if the link X -> X + d crosses the lattice boundary
+                if (joined[d][X] != 0 && lab[X + d] < nl[X]) {
+                    nl[X] = lab[X + d];
+                    nW[X] = W[X + d];
+                    if (X.coordinate(d) == top[d])
+                        nW[X] -= ed;
+                }
+                if (joined[d][X - d] != 0 && lab[X - d] < nl[X]) {
+                    nl[X] = lab[X - d];
+                    nW[X] = W[X - d];
+                    if (X.coordinate(d) == 0)
+                        nW[X] += ed;
+                }
+            }
+        }
+        changed = 0;
+        onsites (ALL) {
+            if (nl[X] < lab[X])
+                changed += 1;
+        }
+        lab = nl;
+        W = nW;
+    } while (changed > 0);
+
+    std::map<uint64_t, hila::ClusterWinding> res;
+    foralldir (d) {
+        CoordinateVector ed = 0;
+        ed[d] = 1;
+        SiteValueSelect<Vector<NDIM + 1, int64_t>> sv;
+        onsites (ALL) {
+            if (joined[d][X] != 0) {
+                CoordinateVector c = W[X] - W[X + d];
+                if (X.coordinate(d) == top[d])
+                    c += ed;
+                if (c.squarenorm() != 0) {
+                    Vector<NDIM + 1, int64_t> v;
+                    v[0] = (int64_t)lab[X];
+                    for (int e = 0; e < NDIM; e++)
+                        v[e + 1] = c[e];
+                    sv.select(X, v);
+                }
+            }
+        }
+        for (size_t i = 0; i < sv.size(); i++) {
+            auto v = sv.value(i);
+            CoordinateVector c;
+            for (int e = 0; e < NDIM; e++)
+                c[e] = v[e + 1];
+            res[(uint64_t)v[0]].add(c);
+        }
+    }
+    return res;
+}
+
+/// compare the windings of all clusters with the reference; returns the number of differences,
+/// the number of wrapping clusters to nwrap and a description of the largest rank to desc
+int64_t compare_windings(const hila::Clusters &cl,
+                         const std::map<uint64_t, hila::ClusterWinding> &ref, int &nwrap,
+                         std::string &desc) {
+    int64_t err = 0;
+    nwrap = 0;
+    int maxrank = -1;
+    for (size_t k = 0; k < cl.number(); k++) {
+        auto w = cl[k].winding();
+        auto it = ref.find(cl[k].label());
+        hila::ClusterWinding r = (it != ref.end()) ? it->second : hila::ClusterWinding();
+        if (w != r)
+            err++;
+        if (w.wraps()) {
+            nwrap++;
+            if (w.rank > maxrank) {
+                maxrank = w.rank;
+                desc = winding_str(w);
+            }
+        }
+    }
+    // all reference windings belong to some cluster
+    int nref = 0;
+    for (auto &e : ref)
+        if (e.second.wraps())
+            nref++;
+    if (nref != nwrap)
+        err++;
+    return err;
+}
+
+/// find the link clusters with all merge methods, expect one cluster with winding w
+/// merge methods for the winding tests: the windings join the links across the lattice
+/// boundary also on one rank, test both methods there too
+std::vector<hila::Clusters::merge_method> winding_merge_methods() {
+    return {hila::Clusters::merge_method::iterate, hila::Clusters::merge_method::gather};
+}
+
+void check_link_winding(const std::string &name, const VectorField<int> &link,
+                        const hila::ClusterWinding &w, int64_t length) {
+    for (auto method : winding_merge_methods()) {
+        hila::Clusters cl;
+        cl.set_merge_method(method);
+        cl.set_winding();
+        cl.find(link);
+        int64_t err = check_merge_method(cl, method) + (cl.number() != 1);
+        std::string got;
+        if (cl.number() == 1) {
+            got = winding_str(cl[0].winding());
+            err += (cl[0].winding() != w) + (cl[0].links() != length) +
+                   (cl[0].wraps() != w.wraps());
+        }
+        report_pass("Cluster winding: " + name + " " + got + merge_name(cl), err, 1e-10);
+    }
+}
+
+void test_clusters_winding() {
+#ifdef VECTORIZED
+    hila::out0 << "Cluster windings are not available on vectorized targets, not tested\n";
+    return;
+#endif
+
+    {
+        // the normal form of the winding basis
+        hila::ClusterWinding w;
+        w.add(cvec(-2, -1));
+        int64_t err = (w != winding_of({cvec(2, 1)}));
+        w.add(cvec(4, 2));
+        err += (w != winding_of({cvec(2, 1)}));
+        w.add(cvec(3, 0));
+        err += (w != winding_of({cvec(1, 2), cvec(0, 3)}));
+        w.add(cvec(0, 1));
+        err += (w != winding_of({cvec(1, 0), cvec(0, 1)}));
+        hila::ClusterWinding u;
+        u.add(cvec(0, 2));
+        u.add(cvec(0, 3));
+        err += (u != winding_of({cvec(0, 1)})) + (u.direction_mask() != 2);
+        report_pass("Cluster winding basis (Hermite normal form)", err, 1e-10);
+    }
+
+    bool small = false;
+    foralldir (d)
+        if (lattice.size(d) < 16)
+            small = true;
+    if (small) {
+        hila::out0 << "Lattice too small for the cluster winding geometry tests\n";
+    } else {
+        const int Lx = lattice.size(e_x), Ly = lattice.size(e_y);
+        foralldir (d) {
+            VectorField<int> link = 0;
+            CoordinateVector c = cvec(3, 5, 7);
+            add_link_path(link, c, repeat(d, lattice.size(d)));
+            CoordinateVector ed = 0;
+            ed[d] = 1;
+            check_link_winding(std::string("line along ") + hila::prettyprint(d), link,
+                               winding_of({ed}), lattice.size(d));
+        }
+        {
+            VectorField<int> link = 0;
+            add_link_path(link, cvec(Lx / 4, Ly / 4, 3),
+                          {e_x, e_x, e_x, e_y, e_y, -e_x, -e_x, -e_x, -e_y, -e_y});
+            check_link_winding("small loop", link, hila::ClusterWinding(), 10);
+        }
+        {
+            // a loop which crosses the x boundary twice, in opposite directions
+            VectorField<int> link = 0;
+            std::vector<Direction> st = repeat(e_x, 6);
+            for (auto v : {repeat(e_y, 3), repeat(-e_x, 6), repeat(-e_y, 3)})
+                st.insert(st.end(), v.begin(), v.end());
+            add_link_path(link, cvec(Lx - 3, Ly / 2, 1), st);
+            check_link_winding("loop across the boundary", link, hila::ClusterWinding(), 18);
+        }
+        {
+            VectorField<int> link = 0;
+            add_link_path(link, cvec(0, 0, 2), staircase(1, 1));
+            check_link_winding("staircase loop", link, winding_of({cvec(1, 1)}), Lx + Ly);
+        }
+        {
+            VectorField<int> link = 0;
+            add_link_path(link, cvec(0, 0, 2), staircase(2, 1));
+            check_link_winding("staircase loop", link, winding_of({cvec(2, 1)}), 2 * Lx + Ly);
+        }
+        {
+            // a line to x and a line to y, joined at a site
+            VectorField<int> link = 0;
+            add_link_path(link, cvec(Lx / 2, Ly / 2, 4), repeat(e_x, Lx));
+            add_link_path(link, cvec(Lx / 2, Ly / 2, 4), repeat(e_y, Ly));
+            check_link_winding("crossing lines", link, winding_of({cvec(1, 0), cvec(0, 1)}),
+                               Lx + Ly);
+        }
+        {
+            // the loops above in one field: several clusters
+            VectorField<int> link = 0;
+            add_link_path(link, cvec(3, 5, 7), repeat(e_x, Lx));
+            add_link_path(link, cvec(Lx / 4, Ly / 4, 3),
+                          {e_x, e_x, e_x, e_y, e_y, -e_x, -e_x, -e_x, -e_y, -e_y});
+            add_link_path(link, cvec(0, 0, 2), staircase(2, 1));
+            add_link_path(link, cvec(Lx / 2, Ly / 2, 4), repeat(e_x, Lx));
+            add_link_path(link, cvec(Lx / 2, Ly / 2, 4), repeat(e_y, Ly));
+            std::map<uint64_t, hila::ClusterWinding> expect;
+            expect[SiteIndex(cvec(0, 5, 7)).value] = winding_of({cvec(1, 0)});
+            expect[SiteIndex(cvec(0, 0, 2)).value] = winding_of({cvec(2, 1)});
+            expect[SiteIndex(cvec(Lx / 2, 0, 4)).value] = winding_of({cvec(1, 0), cvec(0, 1)});
+            for (auto method : winding_merge_methods()) {
+                hila::Clusters cl;
+                cl.set_merge_method(method);
+                cl.set_winding();
+                cl.find(link);
+                int nwrap;
+                std::string desc;
+                int64_t err = (cl.number() != 4) + check_merge_method(cl, method) +
+                              compare_windings(cl, expect, nwrap, desc);
+                report_pass("Cluster winding: 4 loops, " + std::to_string(nwrap) + " wrap" +
+                                merge_name(cl),
+                            err, 1e-10);
+            }
+        }
+    }
+
+    {
+        // colour clusters: a plane x = 1 (colour 0) and a bar of colour 1 (3 x 3 sites wide,
+        // along the directions >= 2); the whole lattice
+        Field<int> col;
+        onsites (ALL) {
+            auto c = X.coordinates();
+            if (c[e_x] == 1)
+                col[X] = 0;
+            else if (c[e_x] >= 4 && c[e_x] < 7 && c[e_y] < 3)
+                col[X] = 1;
+            else
+                col[X] = -1;
+        }
+        std::vector<CoordinateVector> plane;
+        for (int d = 1; d < NDIM; d++) {
+            CoordinateVector ed = 0;
+            ed[d] = 1;
+            plane.push_back(ed);
+        }
+        std::vector<CoordinateVector> all = plane;
+        CoordinateVector ex = 0;
+        ex[0] = 1;
+        all.insert(all.begin(), ex);
+        for (auto method : winding_merge_methods()) {
+            hila::Clusters cl;
+            cl.set_merge_method(method);
+            cl.set_winding();
+            cl.find(col, -1);
+            int64_t err = (cl.number() != 2) + check_merge_method(cl, method);
+            if (cl.number() == 2)
+                err += (cl[0].winding() != winding_of(plane));
+            report_pass("Cluster winding: plane of sites " +
+                            (cl.number() > 0 ? winding_str(cl[0].winding()) : "") +
+                            merge_name(cl),
+                        err, 1e-10);
+
+            Field<int> one = 0;
+            cl.find(one, -1);
+            err = (cl.number() != 1) + (cl.number() == 1 && cl[0].winding() != winding_of(all));
+            report_pass("Cluster winding: whole lattice " +
+                            (cl.number() > 0 ? winding_str(cl[0].winding()) : "") +
+                            merge_name(cl),
+                        err, 1e-10);
+        }
+    }
+
+    {
+        // random clusters compared with the reference, and the same labels as without windings
+#if NDIM == 2
+        constexpr double pc = 0.5927;
+#elif NDIM == 3
+        constexpr double pc = 0.3116;
+#else
+        constexpr double pc = 0.1969;
+#endif
+        // a little above the percolation threshold, so that some cluster wraps
+        Field<int> col;
+        onsites (ALL) {
+            col[X] = (hila::random() < 1.03 * pc) ? 0 : -1;
+        }
+        VectorField<int> joined, link;
+        foralldir (d) {
+            onsites (ALL) {
+                joined[d][X] = (col[X] != -1 && col[X + d] == col[X]) ? 1 : 0;
+                link[d][X] = (hila::random() < 0.25) ? 1 : 0;
+            }
+        }
+        auto ref_col = reference_windings(joined);
+        auto ref_link = reference_windings(link);
+        for (auto method : winding_merge_methods()) {
+            hila::Clusters plain, cl;
+            plain.set_merge_method(method);
+            cl.set_merge_method(method);
+            cl.set_winding();
+            for (int lk = 0; lk < 2; lk++) {
+                if (lk == 0) {
+                    plain.find(col, -1);
+                    cl.find(col, -1);
+                } else {
+                    plain.find(link);
+                    cl.find(link);
+                }
+                int nwrap;
+                std::string desc;
+                int64_t err = compare_windings(cl, lk == 0 ? ref_col : ref_link, nwrap, desc) +
+                              compare_cluster_labels(cl, plain.get_labels()) +
+                              check_merge_method(cl, method);
+                report_pass(std::string("Cluster winding: random ") +
+                                (lk == 0 ? "sites" : "links") + ", " + std::to_string(nwrap) +
+                                " of " + std::to_string(cl.number()) + " wrap " + desc +
+                                merge_name(cl),
+                            err, 1e-10);
+            }
+        }
+    }
+}
+
 /**
  * @brief Test k_binning on an anisotropically blocked lattice
  * @details Field cos(2 pi n x_d / L_d) g(x_perp), blocked by 2 to direction d, has the same
@@ -2648,6 +3058,7 @@ int main(int argc, char **argv) {
     test_extended();
     test_clusters();
     test_clusters_random();
+    test_clusters_winding();
     if (do_io_tests) {
         test_field_io();
         test_hdf5_output();
