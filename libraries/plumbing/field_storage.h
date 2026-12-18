@@ -19,8 +19,14 @@ class field_struct;
 
 #if defined(CUDA) || defined(HIP)
 #define DEVICE __device__
+// get() and set() are also __host__: hilapp marks a function __device__ __host__ when it is
+// called in a site loop (Field::block_from(), unblock_to()), but it only edits the
+// declarations it sees, not the definitions in backend_gpu/.  hipcc and clang refuse a
+// declaration and definition that do not agree.
+#define DEVICE_HOST __device__ __host__
 #else
 #define DEVICE
+#define DEVICE_HOST
 #endif
 
 /**
@@ -43,11 +49,12 @@ class field_storage {
 
 #ifndef VECTORIZED
     // Get an element in a loop
-    DEVICE inline auto get(const unsigned i, const unsigned field_alloc_size) const;
+    DEVICE_HOST inline auto get(const unsigned i, const unsigned field_alloc_size) const;
 
     // Set an element in a loop. Marked const to allow writing through a copy of field_storage
     // captured in a loop, modifies only content in the fieldbuf
-    DEVICE inline void set(const T &value, const unsigned i, const unsigned field_alloc_size) const;
+    DEVICE_HOST inline void set(const T &value, const unsigned i,
+                                const unsigned field_alloc_size) const;
 
     // Get a single element outside loops
     auto get_element(const unsigned i, const Lattice lattice) const;

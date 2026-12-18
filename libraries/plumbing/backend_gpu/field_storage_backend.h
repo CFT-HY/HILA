@@ -36,9 +36,10 @@ void field_storage<T>::copy_field(const Lattice lattice, const field_storage<T> 
 #if !defined(HILAPP)
 
 // These are used in device code. Can be called directly in a kernel.
+// __host__ as well, so that the definitions agree with the declarations (see DEVICE_HOST)
 template <typename T>
-__device__ inline auto field_storage<T>::get(const unsigned i,
-                                             const unsigned field_alloc_size) const {
+__device__ __host__ inline auto field_storage<T>::get(const unsigned i,
+                                                      const unsigned field_alloc_size) const {
     // assert(i < field_alloc_size);
     using base_t = hila::arithmetic_type<T>;
     constexpr unsigned n_elements = sizeof(T) / sizeof(base_t);
@@ -64,8 +65,8 @@ __device__ inline auto field_storage<T>::get(const unsigned i,
 
 template <typename T>
 // template <typename A>
-__device__ inline void field_storage<T>::set(const T &value, const unsigned i,
-                                             const unsigned field_alloc_size) const {
+__device__ __host__ inline void field_storage<T>::set(const T &value, const unsigned i,
+                                                      const unsigned field_alloc_size) const {
     // assert(i < field_alloc_size);
     using base_t = hila::arithmetic_type<T>;
     constexpr unsigned n_elements = sizeof(T) / sizeof(base_t);
