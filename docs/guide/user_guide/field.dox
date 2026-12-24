@@ -655,20 +655,54 @@ Available b.c. types (see `boundary_condition.h`):
 - `hila::periodic`
 - `hila::antiperiodic<dirs...>`, e.g. `hila::antiperiodic<e_t>`: antiperiodic in the listed
   directions, periodic in others
+- `hila::symmetry_bc<...>`: a symmetry operation of the field at the boundary, see below
 
-A b.c. type is an empty struct with static members `is_periodic`, `antiperiodic_mask` (bit
-`dim` set if antiperiodic to dimension `dim`), `kind(Direction)` (returns
-`hila::bc::PERIODIC` or `hila::bc::ANTIPERIODIC` for the direction) and `name()`.  Query the
+A b.c. type is an empty struct with static members `is_periodic`, `kind(Direction)` (returns
+`hila::bc::PERIODIC`, `hila::bc::ANTIPERIODIC` or `hila::bc::SYMMETRY` for the direction),
+`supports<T>()`, `cross(value, direction)` and `name()`.  Query the
 b.c. of a Field with `Field<T, BC>::get_boundary_condition(dir)` or
 `Field<T, BC>::boundary_condition_type`.
 
 The b.c. is applied when a neighbour value is read: in a site loop `f[X + d]` (also
 `f[X + k*d]` and general offsets) is negated if the step from `X` crosses an antiperiodic
-lattice boundary.  The field storage, halos and communications are the same for all b.c.s,
+lattice boundary, or transformed by the symmetry operation.  The field storage, halos and communications are the same for all b.c.s,
 thus non-periodic b.c. need no compile options or extra memory, and periodic Fields have no
 overhead.  The test uses a 1-byte-per-site edge mask of the lattice, created when the first
 non-periodic Field is.  Non-periodic b.c. is not implemented in vectorized (AVX) builds for
 vectorizable element types (compile-time error).
+
+## Symmetry operations at the boundary
+
+With `hila::symmetry_bc` the field is transformed by an operation \f$g_d\f$ at the boundary of
+direction \f$d\f$, \f$f(x + L_d) = g_d f(x)\f$ and \f$f(x - L_d) = g_d^{-1} f(x)\f$.  Give the b.c. a
+name with a struct in file scope (not with `using`, which hilapp does not handle here):
+~~~cpp
+    // f(x + Lx) = -f(x),  f(y + Ly) = f(y)^*, periodic in z
+    struct my_bc : hila::symmetry_bc<hila::bc_at<e_x, hila::bc_negate>,
+                                     hila::bc_at<e_y, hila::bc_conj>> {};
+    Field<Complex<double>, my_bc> phi;
+~~~
+The available operations are `hila::bc_negate` (\f$-f\f$), `hila::bc_conj` (\f$f^*\f$, C-periodic) and
+`hila::bc_negate_conj` (\f$-f^*\f$).  A new operation is a struct with the static functions `up`
+(\f$g\f$) and `down` (\f$g^{-1}\f$):
+~~~cpp
+    struct rotate { // f(x + L) = i f(x)
+        static constexpr hila::bc kind = hila::bc::SYMMETRY;
+        template <typename T> static constexpr bool supports() { return true; }
+        template <typename T> HILA_HOST_DEVICE static inline T up(const T &v) {
+            return T(-v.im, v.re);
+        }
+        template <typename T> HILA_HOST_DEVICE static inline T down(const T &v) {
+            return T(v.im, -v.re);
+        }
+        static std::string name() { return "i f"; }
+    };
+~~~
+- The action or evolution must be invariant under the operations.
+- The operations of different directions must commute.  This is not checked.
+- Fields computed from `f` may need another b.c.: if `f` is C-periodic, its real part is
+  periodic but its imaginary part and phase are antiperiodic.  Functions of a Field keep its
+  b.c. type, so declare the b.c. of the result explicitly if its neighbours are used.
 
 The earlier run-time methods `set_boundary_condition()` and `copy_boundary_condition()` are
 removed.

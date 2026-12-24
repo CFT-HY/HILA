@@ -679,6 +679,155 @@ double bc_neighbour_error(const T &unit) {
     return err / lattice.volume();
 }
 
+#if !defined(VECTORIZED) && NDIM > 1
+/// a user-defined boundary operation which is not its own inverse: rotation of the phase
+struct bc_test_rotate {
+    static constexpr hila::bc kind = hila::bc::SYMMETRY;
+    template <typename T>
+    static constexpr bool supports() {
+        return true;
+    }
+    template <typename T>
+    HILA_HOST_DEVICE static inline T up(const T &v) {
+        return T(-v.im, v.re);
+    }
+    template <typename T>
+    HILA_HOST_DEVICE static inline T down(const T &v) {
+        return T(v.im, -v.re);
+    }
+    static std::string name() {
+        return "i f";
+    }
+};
+
+// b.c. for the tests below: named structs, see hila::symmetry_bc
+struct bc_test_0 : hila::symmetry_bc<hila::bc_at<e_y, hila::bc_negate>> {};
+// f(x + Lx) = -f, f(y + Ly) = f^*
+struct bc_test_1 : hila::symmetry_bc<hila::bc_at<e_x, hila::bc_negate>,
+                                     hila::bc_at<e_y, hila::bc_conj>> {};
+// f(x + Lx) = f^*, f(y + Ly) = -f^*
+struct bc_test_2 : hila::symmetry_bc<hila::bc_at<e_x, hila::bc_conj>,
+                                     hila::bc_at<e_y, hila::bc_negate_conj>> {};
+// user-defined operation
+struct bc_test_3 : hila::symmetry_bc<hila::bc_at<e_y, bc_test_rotate>> {};
+
+// the expected transformations, written out by hand
+struct bc_expect_0 {
+    static Complex<double> up(const Complex<double> &v, int d) {
+        return d == e_y ? -v : v;
+    }
+    static Complex<double> down(const Complex<double> &v, int d) {
+        return up(v, d);
+    }
+};
+struct bc_expect_1 {
+    static Complex<double> up(const Complex<double> &v, int d) {
+        return d == e_x ? -v : (d == e_y ? v.conj() : v);
+    }
+    static Complex<double> down(const Complex<double> &v, int d) {
+        return up(v, d);
+    }
+};
+struct bc_expect_2 {
+    static Complex<double> up(const Complex<double> &v, int d) {
+        return d == e_x ? v.conj() : (d == e_y ? -v.conj() : v);
+    }
+    static Complex<double> down(const Complex<double> &v, int d) {
+        return up(v, d);
+    }
+};
+struct bc_expect_3 {
+    static Complex<double> up(const Complex<double> &v, int d) {
+        return d == e_y ? Complex<double>(-v.im, v.re) : v;
+    }
+    static Complex<double> down(const Complex<double> &v, int d) {
+        return d == e_y ? Complex<double>(v.im, -v.re) : v;
+    }
+};
+
+/**
+ * @brief Neighbour access with a symmetry b.c. B, f(x + L_d) = g_d f(x), compared with g_d
+ * applied by hand to a periodic field: steps X + d, X + 2*d, diagonal offsets, shift by L.
+ * expect::up(v, dim), expect::down(v, dim): g and g^-1 of dimension dim (host functions)
+ */
+template <typename T, typename B, typename expect>
+double bc_symmetry_error() {
+
+    Field<T, B> f;
+    onsites (ALL)
+        f[X].gaussian_random();
+
+    // value of f at any coordinate vector, on all ranks
+    auto value = [&](CoordinateVector c) {
+        CoordinateVector p = c.mod(lattice.size());
+        T v = f[p];
+        foralldir (d) {
+            for (int x = c[d]; x >= lattice.size(d); x -= lattice.size(d))
+                v = expect::up(v, d);
+            for (int x = c[d]; x < 0; x += lattice.size(d))
+                v = expect::down(v, d);
+        }
+        return v;
+    };
+
+    std::vector<CoordinateVector> offsets;
+    foralldir (d) {
+        for (int k : {1, -1, 2, -2, lattice.size(d), -lattice.size(d)}) {
+            CoordinateVector v = 0;
+            v[d] = k;
+            offsets.push_back(v);
+        }
+        foralldir (d2)
+            if (d2 > d) {
+                for (int s : {1, -1}) {
+                    CoordinateVector v = 0;
+                    v[d] = 1;
+                    v[d2] = s;
+                    offsets.push_back(v);
+                    offsets.push_back(-v);
+                }
+            }
+    }
+
+    // sites at the corners and in the middle
+    std::vector<CoordinateVector> sites;
+    CoordinateVector c0 = 0, c1, cm;
+    foralldir (d) {
+        c1[d] = lattice.size(d) - 1;
+        cm[d] = lattice.size(d) / 2;
+    }
+    sites = {c0, c1, cm};
+    foralldir (d) {
+        CoordinateVector c = c0;
+        c[d] = c1[d];
+        sites.push_back(c);
+        c = c1;
+        c[d] = 0;
+        sites.push_back(c);
+    }
+
+    double err = 0;
+    for (const CoordinateVector &v : offsets) {
+        Field<T, B> g = f.shift(v);
+        Field<T> h;
+        h[ALL] = f[X + v];
+        for (const CoordinateVector &c : sites)
+            err += squarenorm(g[c] - value(c + v)) + squarenorm(h[c] - value(c + v));
+    }
+    // direct neighbour access in the loop
+    for (Direction d = e_x; d < NDIRS; ++d) {
+        Field<T> h, h2;
+        h[ALL] = f[X + d];
+        h2[ALL] = f[X + 2 * d];
+        CoordinateVector v = 0;
+        v[abs(d)] = is_up_dir(d) ? 1 : -1;
+        for (const CoordinateVector &c : sites)
+            err += squarenorm(h[c] - value(c + v)) + squarenorm(h2[c] - value(c + v + v));
+    }
+    return err;
+}
+#endif
+
 /**
  * @brief Neighbour access of a Field selected with a loop-local index, F[mu][X+d] with mu
  * defined inside the site loop, with b.c. B.  Compared with the same accesses with a loop
@@ -908,6 +1057,23 @@ void test_boundary_conditions() {
             unit[i] = i + 1;
         report_pass("Default b.c. of the element type, antiperiodic(y), Vector<5,double>",
                     bc_neighbour_error<V5, hila::default_boundary_condition_t<V5>>(unit), 1e-20);
+    }
+#endif
+
+#if !defined(VECTORIZED) && NDIM > 1
+    // general symmetry operations at the boundary
+    {
+        using C = Complex<double>;
+        static_assert(bc_test_0::kind(e_y) == hila::bc::ANTIPERIODIC &&
+                          bc_test_0::kind(e_x_down) == hila::bc::PERIODIC,
+                      "symmetry_bc kind error");
+        report_pass("Symmetry b.c. " + bc_test_0::name(), bc_symmetry_error<C, bc_test_0, bc_expect_0>(), 1e-20);
+
+        report_pass("Symmetry b.c. " + bc_test_1::name(), bc_symmetry_error<C, bc_test_1, bc_expect_1>(), 1e-20);
+
+        report_pass("Symmetry b.c. " + bc_test_2::name(), bc_symmetry_error<C, bc_test_2, bc_expect_2>(), 1e-20);
+
+        report_pass("Symmetry b.c. " + bc_test_3::name(), bc_symmetry_error<C, bc_test_3, bc_expect_3>(), 1e-20);
     }
 #endif
 
