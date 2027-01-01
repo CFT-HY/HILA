@@ -9,6 +9,7 @@
 
 #include <sstream>
 #include <iostream>
+#include <list>
 #include <string>
 #include <cstring> //Memcpy is here...
 #include <math.h>
@@ -142,7 +143,8 @@ class Field {
             Parity par;
         };
 
-        std::vector<shift_buffer_struct> shift_buffer;
+        // list: references to the elements must stay valid when more are added
+        std::list<shift_buffer_struct> shift_buffer;
 #endif
 
 
