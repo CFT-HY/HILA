@@ -92,7 +92,12 @@ class SiteSelect {
     }
 
     void setup() {
+#if !(defined(CUDA) || defined(HIP)) || defined(HILAPP)
         sites.resize(lattice->mynode.volume);
+#else
+        // on GPUs endloop_action() sets the size to the number of selected sites
+        sites.clear();
+#endif
         current_index = 0;
         previous_site = SIZE_MAX;
         n_overflow = 0;
@@ -215,13 +220,21 @@ class SiteSelect {
 
     // this is GPU version of endloop_action
     // skip this for hilapp
+    // n_out: room for the selected elements on the GPU, at least the number of set flags
+    // returns the number of set flags
     template <typename T>
-    void copy_data_to_host_vector(std::vector<T> &dvec, const char *flag, const T *d_data) {
+    size_t copy_data_to_host_vector(std::vector<T> &dvec, const char *flag, const T *d_data,
+                                    size_t n_out) {
+        if (n_out == 0) {
+            dvec.clear();
+            return 0;
+        }
+
         void *d_temp_storage = nullptr;
         size_t temp_storage_bytes = 0;
 
         T *out;
-        gpuMalloc(&out, lattice->mynode.volume * sizeof(T));
+        gpuMalloc(&out, n_out * sizeof(T));
 
         int *num_selected_d;
         gpuMalloc(&num_selected_d, sizeof(int));
@@ -240,6 +253,7 @@ class SiteSelect {
         int num_selected;
         gpuMemcpy(&num_selected, num_selected_d, sizeof(int), gpuMemcpyDeviceToHost);
         gpuFree(num_selected_d);
+        const size_t n_flags = num_selected;
 
         if (num_selected > nmax) {
             n_overflow = num_selected - nmax;
@@ -247,14 +261,16 @@ class SiteSelect {
         }
         dvec.resize(num_selected);
 
-        gpuMemcpy(dvec.data(), out, sizeof(T) * num_selected, gpuMemcpyDeviceToHost);
+        if (num_selected > 0)
+            gpuMemcpy(dvec.data(), out, sizeof(T) * num_selected, gpuMemcpyDeviceToHost);
         gpuFree(out);
+        return n_flags;
     }
 
     // endloop action for this
     void endloop_action(const char *flag, const SiteIndex *d_sites) {
 
-        copy_data_to_host_vector(sites, flag, d_sites);
+        copy_data_to_host_vector(sites, flag, d_sites, lattice->mynode.volume);
 
         if (auto_join)
             join();
@@ -279,7 +295,11 @@ class SiteValueSelect : public SiteSelect {
 
     void setup() {
         SiteSelect::setup();
+#if !(defined(CUDA) || defined(HIP)) || defined(HILAPP)
         values.resize(lattice->mynode.volume);
+#else
+        values.clear();
+#endif
     }
 
     void clear() {
@@ -322,8 +342,10 @@ class SiteValueSelect : public SiteSelect {
 #else
     // skip this for hilapp
     void endloop_action(const char *flag, const SiteIndex *d_sites, const T *d_values) {
-        copy_data_to_host_vector(sites, flag, d_sites);
-        copy_data_to_host_vector(values, flag, d_values);
+        // the sites give the number of selected values, so that the (often much larger) values
+        // need room only for these
+        size_t n = copy_data_to_host_vector(sites, flag, d_sites, lattice->mynode.volume);
+        copy_data_to_host_vector(values, flag, d_values, n);
 
         if (auto_join)
             join();
