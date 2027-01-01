@@ -278,10 +278,6 @@ void Field<T, BC>::buffered_shift_offsets(const CoordinateVector &v, Parity par)
     if (v.norm_L1() == 0)
         return;
 
-    // alloc enough storage, so that no new allocs are needed - cheap!
-    if (fs->shift_buffer.capacity() == 0)
-        fs->shift_buffer.reserve(100);
-
     // Do we have the shift?
     for (auto &r : fs->shift_buffer) {
         if (r.offset == v) {
