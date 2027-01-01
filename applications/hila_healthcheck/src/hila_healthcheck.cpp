@@ -828,6 +828,115 @@ double bc_symmetry_error() {
 }
 #endif
 
+#if !defined(VECTORIZED) && NDIM > 1
+/// Multiply h by the real 2x2 matrix (a b; c d) of the boundary operation at the sites from
+/// which the step v[dir] crosses the lattice boundary.  The matrix is found on the host from
+/// expect::up() or down(), so the operation of the b.c. itself is not used.
+template <typename T, typename expect>
+void bc_apply_expected(Field<T> &h, Direction dir, int step) {
+    if (step == 0)
+        return;
+    const Complex<double> one(1, 0), im(0, 1);
+    const Complex<double> r = (step > 0) ? expect::up(one, dir) : expect::down(one, dir);
+    const Complex<double> i = (step > 0) ? expect::up(im, dir) : expect::down(im, dir);
+    const double a = r.re, b = i.re, c = r.im, d = i.im;
+    const int L = lattice.size(dir);
+    onsites (ALL) {
+        int x = X.coordinate(dir) + step;
+        if (x < 0 || x >= L) {
+            T v = h[X];
+            h[X].re = a * v.re + b * v.im;
+            h[X].im = c * v.re + d * v.im;
+        }
+    }
+}
+
+/**
+ * @brief As bc_symmetry_error(), but at all sites, and with a Field or direction selected
+ * inside the site loop.  T can also be Complex<float>.
+ */
+template <typename T, typename B, typename expect>
+double bc_symmetry_all_sites_error() {
+
+    Field<T, B> F[NDIM];
+    Field<T> p[NDIM];
+    foralldir (mu) {
+        onsites (ALL)
+            F[mu][X].gaussian_random();
+        p[mu][ALL] = F[mu][X];
+    }
+
+    double err = 0;
+
+    // steps d, 2 d, and d + d2 across an edge or corner of the lattice
+    Field<T> sum = 0;
+    for (Direction d = e_x; d < NDIRS; ++d) {
+        const int s = is_up_dir(d) ? 1 : -1;
+        const double w = 1 + (int)d;
+        Field<T> h;
+        h[ALL] = p[0][X + d];
+        bc_apply_expected<T, expect>(h, abs(d), s);
+        onsites (ALL) {
+            err += squarenorm(F[0][X + d] - h[X]);
+            sum[X] += w * h[X];
+        }
+
+        h[ALL] = p[0][X + 2 * d];
+        bc_apply_expected<T, expect>(h, abs(d), 2 * s);
+        onsites (ALL)
+            err += squarenorm(F[0][X + 2 * d] - h[X]);
+
+        for (Direction d2 = e_x; d2 < NDIRS; ++d2) {
+            if (abs(d2) <= abs(d))
+                continue;
+            CoordinateVector v = 0;
+            v[abs(d)] = s;
+            v[abs(d2)] = is_up_dir(d2) ? 1 : -1;
+            h[ALL] = p[0][X + v];
+            foralldir (k)
+                bc_apply_expected<T, expect>(h, k, v[k]);
+            onsites (ALL)
+                err += squarenorm(F[0][X + v] - h[X]);
+        }
+    }
+
+    // loop-local direction
+    Field<T> g;
+    onsites (ALL) {
+        T a = 0;
+        for (Direction d = e_x; d < NDIRS; ++d)
+            a += (1 + (int)d) * F[0][X + d];
+        g[X] = a;
+    }
+    onsites (ALL)
+        err += squarenorm(g[X] - sum[X]);
+
+    // loop-local Field index and direction
+    sum = 0;
+    foralldir (mu)
+        foralldir (nu)
+            if (mu != nu) {
+                const double w = 1 + (int)mu + NDIM * (int)nu;
+                Field<T> h;
+                h[ALL] = p[mu][X + nu];
+                bc_apply_expected<T, expect>(h, nu, 1);
+                sum[ALL] += w * h[X];
+            }
+    onsites (ALL) {
+        T a = 0;
+        foralldir (mu)
+            foralldir (nu)
+                if (mu != nu)
+                    a += (1 + (int)mu + NDIM * (int)nu) * F[mu][X + nu];
+        g[X] = a;
+    }
+    onsites (ALL)
+        err += squarenorm(g[X] - sum[X]);
+
+    return err / lattice.volume();
+}
+#endif
+
 /**
  * @brief Neighbour access of a Field selected with a loop-local index, F[mu][X+d] with mu
  * defined inside the site loop, with b.c. B.  Compared with the same accesses with a loop
@@ -1068,12 +1177,28 @@ void test_boundary_conditions() {
                           bc_test_0::kind(e_x_down) == hila::bc::PERIODIC,
                       "symmetry_bc kind error");
         report_pass("Symmetry b.c. " + bc_test_0::name(), bc_symmetry_error<C, bc_test_0, bc_expect_0>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_0::name() + ", all sites, double",
+                    bc_symmetry_all_sites_error<C, bc_test_0, bc_expect_0>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_0::name() + ", all sites, float",
+                    bc_symmetry_all_sites_error<Complex<float>, bc_test_0, bc_expect_0>(), 1e-9);
 
         report_pass("Symmetry b.c. " + bc_test_1::name(), bc_symmetry_error<C, bc_test_1, bc_expect_1>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_1::name() + ", all sites, double",
+                    bc_symmetry_all_sites_error<C, bc_test_1, bc_expect_1>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_1::name() + ", all sites, float",
+                    bc_symmetry_all_sites_error<Complex<float>, bc_test_1, bc_expect_1>(), 1e-9);
 
         report_pass("Symmetry b.c. " + bc_test_2::name(), bc_symmetry_error<C, bc_test_2, bc_expect_2>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_2::name() + ", all sites, double",
+                    bc_symmetry_all_sites_error<C, bc_test_2, bc_expect_2>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_2::name() + ", all sites, float",
+                    bc_symmetry_all_sites_error<Complex<float>, bc_test_2, bc_expect_2>(), 1e-9);
 
         report_pass("Symmetry b.c. " + bc_test_3::name(), bc_symmetry_error<C, bc_test_3, bc_expect_3>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_3::name() + ", all sites, double",
+                    bc_symmetry_all_sites_error<C, bc_test_3, bc_expect_3>(), 1e-20);
+        report_pass("Symmetry b.c. " + bc_test_3::name() + ", all sites, float",
+                    bc_symmetry_all_sites_error<Complex<float>, bc_test_3, bc_expect_3>(), 1e-9);
     }
 #endif
 
