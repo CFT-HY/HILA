@@ -35,5 +35,15 @@ void ensure_assign_zero_is_loop_function() {
     }
 }
 
+/// the functions used by a non-periodic b.c. (e.g. T::conj()), see boundary_condition.h
+template <typename T, typename BC>
+void ensure_bc_is_loop_function() {
+    if constexpr (!BC::is_periodic) {
+        Field<T, BC> f;
+        onsites(ALL) f[X] = BC::cross(f[X], (int)e_x);
+        onsites(ALL) if (X.coordinate(e_x) == 0) f[X] = BC::cross(f[X], (int)e_x);
+    }
+}
+
 #endif
 #endif

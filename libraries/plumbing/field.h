@@ -9,6 +9,7 @@
 
 #include <sstream>
 #include <iostream>
+#include <list>
 #include <string>
 #include <cstring> //Memcpy is here...
 #include <math.h>
@@ -142,7 +143,8 @@ class Field {
             Parity par;
         };
 
-        std::vector<shift_buffer_struct> shift_buffer;
+        // list: references to the elements must stay valid when more are added
+        std::list<shift_buffer_struct> shift_buffer;
 #endif
 
 
@@ -388,9 +390,9 @@ class Field {
                   "    using base_type = hila::arithmetic_type<T>;\n"
                   "    using argument_type = T;\n");
 
-    static_assert(BC::is_periodic || hila::has_unary_minus<T>::value,
-                  "antiperiodic boundary conditions possible only for types which implement "
-                  "unary minus (-) -operator and are not unsigned");
+    static_assert(BC::template supports<T>(),
+                  "the boundary condition cannot be used with this element type: antiperiodic "
+                  "needs the unary minus (-) -operator (and not unsigned), conjugation conj()");
 #ifdef VECTORIZED
     // the neighbour permutations of the vectorized layout do not implement non-periodic
     // b.c. (wrong results also with the earlier runtime set_boundary_condition())
@@ -2634,6 +2636,7 @@ inline void ensure_field_operators_exist() {
 
     ensure_unary_minus_is_loop_function<T>();
     ensure_assign_zero_is_loop_function<T>();
+    ensure_bc_is_loop_function<T, BC>();
 
     // make shift also explicit
     CoordinateVector v = 0;
